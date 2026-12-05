@@ -322,3 +322,107 @@ export interface BrowserAgentStatus {
 	total: number;
 	cap: number;
 }
+
+// ── Agent API (build with the pre.dev agent) ────────────────────────────────
+
+/** `build` starts building right away; `plan` writes the plan first (architect mode). */
+export type AgentProjectMode = "build" | "plan";
+/** Chat mode for a message: `auto` lets the agent act, `plan` restricts it to planning. */
+export type AgentChatMode = "auto" | "plan";
+
+export interface AgentCreateProjectOptions {
+	/** What to build, in plain words. */
+	prompt: string;
+	mode?: AgentProjectMode;
+	/** A model key such as `anthropic::claude-opus-4-5`; omit for the default. */
+	model?: string;
+	/** Retrying with the same key returns the same project instead of a second one. */
+	idempotencyKey?: string;
+}
+
+export interface AgentProject {
+	projectId: string;
+	/** The project's Main chat session. */
+	sessionId: string | null;
+}
+
+export interface AgentSendOptions {
+	message: string;
+	/** Defaults to the project's Main session. */
+	sessionId?: string;
+	mode?: AgentChatMode;
+	model?: string;
+}
+
+export interface AgentMessageAccepted {
+	sessionId: string | null;
+	/** The agent's reply message id, when it was known before the call returned. */
+	messageId?: string;
+}
+
+export interface AgentBuildNextOptions {
+	/** A custom task to build instead of the next one in the plan. */
+	task?: string;
+	sessionId?: string;
+	/** Stop the run once it has spent this many credits. */
+	maxCredits?: number;
+}
+
+export interface AgentBuildAllOptions {
+	maxCredits?: number;
+}
+
+export interface AgentBuildAccepted {
+	sessionId: string | null;
+	kind: "next" | "all";
+	message?: string;
+}
+
+export interface AgentFeatureStatus {
+	id: string;
+	name: string;
+	status: string;
+	statusText: string;
+	doneStories: number;
+	totalStories: number;
+}
+
+export interface AgentStatus {
+	projectId: string;
+	sessionId: string | null;
+	state: "running" | "idle";
+	agentStatus: string | null;
+	runTitle: string | null;
+	chatMode: string;
+	progress: { percent: number; done: number; total: number; left: number; ready: number };
+	summary: string;
+	features: AgentFeatureStatus[];
+	creditsUsed: number;
+}
+
+export interface AgentStopResult {
+	stopped: boolean;
+	message: string;
+}
+
+export interface AgentStreamOptions {
+	sessionId?: string;
+	/** Resume after this cursor (from a previous `cursor` event). */
+	cursor?: string;
+	/** End the iterator after the run's `done` event (default true). */
+	untilDone?: boolean;
+	/** Reconnect from the last cursor when the connection drops (default 5 tries; 0 = never). */
+	maxReconnects?: number;
+	signal?: AbortSignal;
+}
+
+export type AgentEvent =
+	| { event: "message.delta"; data: { messageId: string; delta: string; subAgentId?: string } }
+	| {
+			event: "message";
+			data: { messageId: string; role: string; content: string; completed: boolean; replayed?: boolean; subAgentId?: string };
+	  }
+	| { event: "tool"; data: { messageId: string; tool: string; toolId: string | null; text: string; completed: boolean } }
+	| { event: "status"; data: { state: "running" | "idle"; agentStatus: string | null; runTitle: string | null } }
+	| { event: "done"; data: { state: "idle" } }
+	| { event: "cursor"; data: { cursor: string } };

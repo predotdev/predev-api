@@ -24,6 +24,7 @@ import {
 	RateLimitError,
 	exceptionForCode,
 } from "./exceptions.js";
+import { AgentClient } from "./agent.js";
 
 /**
  * Client for interacting with the Pre.dev Architect API.
@@ -66,6 +67,12 @@ export class PredevAPI {
 	private headers: Record<string, string>;
 
 	/**
+	 * Build with the pre.dev agent: create a project, send messages, stream
+	 * events, build the plan, check status, stop.
+	 */
+	readonly agent: AgentClient;
+
+	/**
 	 * Create a new Pre.dev API client
 	 *
 	 * @param config - Configuration options
@@ -81,6 +88,7 @@ export class PredevAPI {
 			Authorization: `Bearer ${this.apiKey}`,
 			"Content-Type": "application/json",
 		};
+		this.agent = new AgentClient({ baseUrl: this.baseUrl, headers: this.headers });
 	}
 
 	/**

@@ -460,6 +460,55 @@ For more information about the Pre.dev Architect API, visit:
 
 For issues, questions, or contributions, please visit the [GitHub repository](https://github.com/predotdev/predev-api).
 
+## Build with the agent
+
+`client.agent` drives the pre.dev coding agent: create a project from a prompt, stream what the agent does, build the plan task by task, and check progress.
+
+```python
+import os
+from predev_api import PredevAPI
+
+client = PredevAPI(api_key=os.environ["PREDEV_API_KEY"])
+
+# 1. Create a project. The agent starts on it right away.
+project = client.agent.create_project(
+    "A habit tracker with daily streaks and reminders",
+    mode="plan",  # "build" (default) builds right away; "plan" plans first
+)
+project_id = project["projectId"]
+
+# 2. Stream the agent's work until the run is done.
+for event in client.agent.stream(project_id):
+    if event["event"] == "message.delta":
+        print(event["data"]["delta"], end="", flush=True)
+    elif event["event"] == "tool":
+        print(f"\n[{event['data']['tool']}]")
+
+# 3. Build the next task in the plan, capped at 50 credits, and follow it.
+client.agent.build_next(project_id, max_credits=50)
+for event in client.agent.stream(project_id):
+    if event["event"] == "status":
+        print(event["data"]["agentStatus"] or event["data"]["state"])
+
+# 4. Check progress.
+status = client.agent.status(project_id)
+print(f"{status['progress']['percent']}% built, {status['creditsUsed']} credits used")
+```
+
+### Agent methods
+
+| Method | What it does |
+| --- | --- |
+| `agent.create_project(prompt, mode=None, model=None, idempotency_key=None)` | New project from a prompt. Returns `{"projectId", "sessionId"}`. |
+| `agent.send(project_id, message, session_id=None, mode=None, model=None)` | Send a message (`mode`: `"auto"` or `"plan"`). Returns once the agent accepts it. |
+| `agent.stream(project_id, session_id=None, cursor=None, until_done=True, max_reconnects=5)` | Iterator of `message.delta`, `message`, `tool`, `status`, `done`, `cursor` events. Ends after `done` by default and reconnects from the last cursor. |
+| `agent.build_next(project_id, task=None, session_id=None, max_credits=None)` | Build the next task in the plan, or `task`. |
+| `agent.build_all(project_id, max_credits=None)` | Build every remaining task. |
+| `agent.status(project_id, session_id=None)` | `state` (`running`/`idle`), plan `progress`, `features`, `creditsUsed`. |
+| `agent.stop(project_id, session_id=None)` | Stop the running agent. |
+
+To resume a stream later, keep the last `cursor` event's `data["cursor"]` and pass it as `cursor=`: you get every message that changed since, then live events.
+
 ## Browser Tasks
 
 Run browser automation — navigate, interact, and/or extract data from any web page. Each task navigates a URL, performs actions, and optionally returns typed JSON.

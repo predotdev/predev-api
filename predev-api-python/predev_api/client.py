@@ -11,6 +11,7 @@ from typing import Any, BinaryIO, Literal
 
 import requests
 
+from .agent import AgentClient
 from .exceptions import (
     AuthenticationError,
     PredevAPIError,
@@ -286,6 +287,10 @@ class PredevAPI:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
+
+        #: Build with the pre.dev agent: create a project, send messages,
+        #: stream events, build the plan, check status, stop.
+        self.agent = AgentClient(self)
 
     def fast_spec(
         self,
