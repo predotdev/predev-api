@@ -380,6 +380,52 @@ interface HumanSpecJson {
   roles: SpecRole[];
 }
 ```
+## Build with the agent
+
+`client.agent` drives the pre.dev coding agent: create a project from a prompt, stream what the agent does, build the plan task by task, and check progress.
+
+```typescript
+import { PredevAPI } from "predev-api";
+
+const client = new PredevAPI({ apiKey: process.env.PREDEV_API_KEY! });
+
+// 1. Create a project. The agent starts on it right away.
+const { projectId } = await client.agent.createProject({
+  prompt: "A habit tracker with daily streaks and reminders",
+  mode: "plan", // "build" (default) builds right away; "plan" plans first
+});
+
+// 2. Stream the agent's work until the run is done.
+for await (const ev of client.agent.stream(projectId)) {
+  if (ev.event === "message.delta") process.stdout.write(ev.data.delta);
+  if (ev.event === "tool") console.log(`\n[${ev.data.tool}]`);
+}
+
+// 3. Build the next task in the plan, capped at 50 credits, and follow it.
+await client.agent.buildNext(projectId, { maxCredits: 50 });
+for await (const ev of client.agent.stream(projectId)) {
+  if (ev.event === "status") console.log(ev.data.agentStatus ?? ev.data.state);
+}
+
+// 4. Check progress.
+const status = await client.agent.status(projectId);
+console.log(`${status.progress.percent}% built, ${status.creditsUsed} credits used`);
+```
+
+### Agent methods
+
+| Method | What it does |
+| --- | --- |
+| `agent.createProject({ prompt, mode?, model?, idempotencyKey? })` | New project from a prompt. Returns `{ projectId, sessionId }`. |
+| `agent.send(projectId, { message, sessionId?, mode?, model? })` | Send a message (`mode`: `"auto"` or `"plan"`). Returns once the agent accepts it. |
+| `agent.stream(projectId, { sessionId?, cursor?, untilDone?, maxReconnects?, signal? })` | Async iterator of `message.delta`, `message`, `tool`, `status`, `done`, `cursor` events. Ends after `done` by default and reconnects from the last cursor. |
+| `agent.buildNext(projectId, { task?, sessionId?, maxCredits? })` | Build the next task in the plan, or `task`. |
+| `agent.buildAll(projectId, { maxCredits? })` | Build every remaining task. |
+| `agent.status(projectId, { sessionId? })` | `state` (`running`/`idle`), plan `progress`, `features`, `creditsUsed`. |
+| `agent.stop(projectId, { sessionId? })` | Stop the running agent. |
+
+To resume a stream later, keep the last `cursor` event's `data.cursor` and pass it as `cursor`: you get every message that changed since, then live events.
+
 ## Browser Tasks
 
 Run browser automation — navigate to, interact with, and/or extract data from any web page. Each task navigates a URL, optionally performs actions, and returns typed JSON.

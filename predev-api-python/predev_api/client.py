@@ -2,18 +2,20 @@
 Client for the Pre.dev Architect API
 """
 
-from typing import Optional, Dict, Any, Literal, List, Union, BinaryIO, Iterator
-from dataclasses import dataclass
+from __future__ import annotations
+
 import json
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any, BinaryIO, Literal
+
 import requests
+
+from .agent import AgentClient
 from .exceptions import (
-    PredevAPIError,
     AuthenticationError,
+    PredevAPIError,
     RateLimitError,
-    SubscriptionRequiredError,
-    InsufficientCreditsError,
-    QueueFullError,
-    BatchTooLargeError,
     exception_for_code,
 )
 
@@ -21,13 +23,15 @@ from .exceptions import (
 @dataclass
 class AsyncResponse:
     """Async mode response class"""
+
     specId: str
-    status: Literal['pending', 'processing', 'completed', 'failed']
+    status: Literal["pending", "processing", "completed", "failed"]
 
 
 @dataclass
 class ZippedDocsUrl:
     """Zipped documentation URL class"""
+
     platform: str
     masterZipShortUrl: str
 
@@ -36,7 +40,7 @@ class ZippedDocsUrl:
 class SpecCoreFunctionality:
     name: str
     description: str
-    priority: Optional[str] = None
+    priority: str | None = None
 
 
 @dataclass
@@ -49,9 +53,9 @@ class SpecTechStackItem:
 class SpecPersona:
     title: str
     description: str
-    primaryGoals: Optional[List[str]] = None
-    painPoints: Optional[List[str]] = None
-    keyTasks: Optional[List[str]] = None
+    primaryGoals: list[str] | None = None
+    painPoints: list[str] | None = None
+    keyTasks: list[str] | None = None
 
 
 @dataclass
@@ -62,56 +66,56 @@ class SpecRole:
 
 @dataclass
 class CodingAgentSubTask:
-    id: Optional[str] = None
+    id: str | None = None
     description: str = ""
     complexity: str = ""
 
 
 @dataclass
 class CodingAgentStory:
-    id: Optional[str] = None
+    id: str | None = None
     title: str = ""
-    description: Optional[str] = None
-    acceptanceCriteria: Optional[List[str]] = None
-    complexity: Optional[str] = None
-    subTasks: Optional[List[CodingAgentSubTask]] = None
+    description: str | None = None
+    acceptanceCriteria: list[str] | None = None
+    complexity: str | None = None
+    subTasks: list[CodingAgentSubTask] | None = None
 
 
 @dataclass
 class CodingAgentMilestone:
     milestoneNumber: int = 0
     description: str = ""
-    stories: Optional[List[CodingAgentStory]] = None
+    stories: list[CodingAgentStory] | None = None
 
 
 @dataclass
 class CodingAgentSpecJson:
-    title: Optional[str] = None
+    title: str | None = None
     executiveSummary: str = ""
-    coreFunctionalities: Optional[List[SpecCoreFunctionality]] = None
-    techStack: Optional[List[SpecTechStackItem]] = None
-    techStackGrouped: Optional[Dict[str, List[str]]] = None
-    milestones: Optional[List[CodingAgentMilestone]] = None
+    coreFunctionalities: list[SpecCoreFunctionality] | None = None
+    techStack: list[SpecTechStackItem] | None = None
+    techStackGrouped: dict[str, list[str]] | None = None
+    milestones: list[CodingAgentMilestone] | None = None
 
 
 @dataclass
 class HumanSpecSubTask:
-    id: Optional[str] = None
+    id: str | None = None
     description: str = ""
     hours: float = 0
     complexity: str = ""
-    roles: Optional[List[SpecRole]] = None
+    roles: list[SpecRole] | None = None
 
 
 @dataclass
 class HumanSpecStory:
-    id: Optional[str] = None
+    id: str | None = None
     title: str = ""
-    description: Optional[str] = None
-    acceptanceCriteria: Optional[List[str]] = None
+    description: str | None = None
+    acceptanceCriteria: list[str] | None = None
     hours: float = 0
-    complexity: Optional[str] = None
-    subTasks: Optional[List[HumanSpecSubTask]] = None
+    complexity: str | None = None
+    subTasks: list[HumanSpecSubTask] | None = None
 
 
 @dataclass
@@ -119,46 +123,46 @@ class HumanSpecMilestone:
     milestoneNumber: int = 0
     description: str = ""
     hours: float = 0
-    stories: Optional[List[HumanSpecStory]] = None
+    stories: list[HumanSpecStory] | None = None
 
 
 @dataclass
 class HumanSpecJson:
-    title: Optional[str] = None
+    title: str | None = None
     executiveSummary: str = ""
-    coreFunctionalities: Optional[List[SpecCoreFunctionality]] = None
-    personas: Optional[List[SpecPersona]] = None
-    techStack: Optional[List[SpecTechStackItem]] = None
-    techStackGrouped: Optional[Dict[str, List[str]]] = None
-    milestones: Optional[List[HumanSpecMilestone]] = None
-    totalHours: Optional[float] = None
-    roles: Optional[List[SpecRole]] = None
+    coreFunctionalities: list[SpecCoreFunctionality] | None = None
+    personas: list[SpecPersona] | None = None
+    techStack: list[SpecTechStackItem] | None = None
+    techStackGrouped: dict[str, list[str]] | None = None
+    milestones: list[HumanSpecMilestone] | None = None
+    totalHours: float | None = None
+    roles: list[SpecRole] | None = None
 
 
 @dataclass
 class SpecGraphNode:
     id: str = ""
     label: str = ""
-    type: Optional[str] = None
-    description: Optional[str] = None
+    type: str | None = None
+    description: str | None = None
     # userFlowGraph: BFS depth from roles (roles = 0, flows >= 1, None when
     # unreachable). architectureGraph: C4 diagram level ("C1" | "C2").
-    level: Optional[Union[int, str]] = None
-    hours: Optional[float] = None
+    level: int | str | None = None
+    hours: float | None = None
 
 
 @dataclass
 class SpecGraphEdge:
     source: str = ""
     target: str = ""
-    description: Optional[str] = None
-    edgeType: Optional[str] = None
+    description: str | None = None
+    edgeType: str | None = None
 
 
 @dataclass
 class SpecGraph:
-    nodes: Optional[List['SpecGraphNode']] = None
-    edges: Optional[List['SpecGraphEdge']] = None
+    nodes: list[SpecGraphNode] | None = None
+    edges: list[SpecGraphEdge] | None = None
 
 
 @dataclass
@@ -180,57 +184,60 @@ class SpecEnrichedTechStackItem:
     useFor: str = ""
     reason: str = ""
     description: str = ""
-    link: Optional[str] = None
-    helpfulLinks: Optional[List['HelpfulLink']] = None
-    alternatives: Optional[List['AlternativeTechStackItemApi']] = None
+    link: str | None = None
+    helpfulLinks: list[HelpfulLink] | None = None
+    alternatives: list[AlternativeTechStackItemApi] | None = None
 
 
 @dataclass
 class SpecResponse:
     """Status check response class"""
-    _id: Optional[str] = None
-    created: Optional[str] = None
 
-    endpoint: Optional[Literal['fast_spec', 'deep_spec']] = None
-    input: Optional[str] = None
-    status: Optional[Literal['pending',
-                             'processing', 'completed', 'failed']] = None
-    success: Optional[bool] = None
+    _id: str | None = None
+    created: str | None = None
 
-    uploadedFileShortUrl: Optional[str] = None
-    uploadedFileName: Optional[str] = None
-    codingAgentSpecUrl: Optional[str] = None
-    humanSpecUrl: Optional[str] = None
-    totalHumanHours: Optional[int] = None
-    codingAgentSpecJson: Optional['CodingAgentSpecJson'] = None
-    codingAgentSpecMarkdown: Optional[str] = None
-    humanSpecJson: Optional['HumanSpecJson'] = None
-    humanSpecMarkdown: Optional[str] = None
-    executionTime: Optional[int] = None
+    endpoint: Literal["fast_spec", "deep_spec"] | None = None
+    input: str | None = None
+    status: Literal["pending", "processing", "completed", "failed"] | None = None
+    success: bool | None = None
 
-    architectureInfographicUrl: Optional[str] = None
+    uploadedFileShortUrl: str | None = None
+    uploadedFileName: str | None = None
+    codingAgentSpecUrl: str | None = None
+    humanSpecUrl: str | None = None
+    totalHumanHours: int | None = None
+    codingAgentSpecJson: CodingAgentSpecJson | None = None
+    codingAgentSpecMarkdown: str | None = None
+    humanSpecJson: HumanSpecJson | None = None
+    humanSpecMarkdown: str | None = None
+    executionTime: int | None = None
 
-    predevUrl: Optional[str] = None
+    architectureInfographicUrl: str | None = None
 
-    zippedDocsUrls: Optional[List['ZippedDocsUrl']] = None
+    predevUrl: str | None = None
 
-    errorMessage: Optional[str] = None
-    progress: Optional[int] = None  # Overall progress percentage (0-100)
-    progressMessage: Optional[str] = None  # Detailed progress message (e.g., "Generating User Stories...")
+    zippedDocsUrls: list[ZippedDocsUrl] | None = None
+
+    errorMessage: str | None = None
+    progress: int | None = None  # Overall progress percentage (0-100)
+    progressMessage: str | None = (
+        None  # Detailed progress message (e.g., "Generating User Stories...")
+    )
 
     # Credit usage - available during processing (real-time accumulation) and on completion
     # Fast spec: typically ~5-10 credits, Deep spec: typically ~10-50 credits
-    creditsUsed: Optional[float] = None  # Total credits consumed by this spec generation
+    creditsUsed: float | None = None  # Total credits consumed by this spec generation
 
     # Graph data (only when completed)
-    userFlowGraph: Optional['SpecGraph'] = None
-    architectureGraph: Optional['SpecGraph'] = None
-    enrichedTechStack: Optional[List['SpecEnrichedTechStackItem']] = None
+    userFlowGraph: SpecGraph | None = None
+    architectureGraph: SpecGraph | None = None
+    enrichedTechStack: list[SpecEnrichedTechStackItem] | None = None
 
 
 @dataclass
 class ErrorResponse:
     """Error response class"""
+
     error: str
     message: str
 
@@ -238,7 +245,8 @@ class ErrorResponse:
 @dataclass
 class ListSpecsResponse:
     """List/Find specs response class"""
-    specs: List['SpecResponse']
+
+    specs: list[SpecResponse]
     total: int
     hasMore: bool
 
@@ -246,6 +254,7 @@ class ListSpecsResponse:
 @dataclass
 class CreditsBalanceResponse:
     """Credits balance response class"""
+
     success: bool
     creditsRemaining: int
 
@@ -269,26 +278,26 @@ class PredevAPI:
         >>> print(result)
     """
 
-    def __init__(
-        self,
-        api_key: str,
-        base_url: str = "https://api.pre.dev"
-    ):
+    def __init__(self, api_key: str, base_url: str = "https://api.pre.dev"):
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
 
         # Set up headers with Authorization Bearer token
         self.headers = {
             "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
         }
+
+        #: Build with the pre.dev agent: create a project, send messages,
+        #: stream events, build the plan, check status, stop.
+        self.agent = AgentClient(self)
 
     def fast_spec(
         self,
         input_text: str,
-        current_context: Optional[str] = None,
-        doc_urls: Optional[List[str]] = None,
-        file: Optional[Union[str, BinaryIO]] = None
+        current_context: str | None = None,
+        doc_urls: list[str] | None = None,
+        file: str | BinaryIO | None = None,
     ) -> SpecResponse:
         """
         Generate a fast specification for your project.
@@ -322,15 +331,15 @@ class PredevAPI:
             input_text=input_text,
             current_context=current_context,
             doc_urls=doc_urls,
-            file=file
+            file=file,
         )
 
     def deep_spec(
         self,
         input_text: str,
-        current_context: Optional[str] = None,
-        doc_urls: Optional[List[str]] = None,
-        file: Optional[Union[str, BinaryIO]] = None
+        current_context: str | None = None,
+        doc_urls: list[str] | None = None,
+        file: str | BinaryIO | None = None,
     ) -> SpecResponse:
         """
         Generate a deep specification for your project.
@@ -365,15 +374,15 @@ class PredevAPI:
             input_text=input_text,
             current_context=current_context,
             doc_urls=doc_urls,
-            file=file
+            file=file,
         )
 
     def fast_spec_async(
         self,
         input_text: str,
-        current_context: Optional[str] = None,
-        doc_urls: Optional[List[str]] = None,
-        file: Optional[Union[str, BinaryIO]] = None
+        current_context: str | None = None,
+        doc_urls: list[str] | None = None,
+        file: str | BinaryIO | None = None,
     ) -> AsyncResponse:
         """
         Generate a fast specification asynchronously for your project.
@@ -410,15 +419,15 @@ class PredevAPI:
             input_text=input_text,
             current_context=current_context,
             doc_urls=doc_urls,
-            file=file
+            file=file,
         )
 
     def deep_spec_async(
         self,
         input_text: str,
-        current_context: Optional[str] = None,
-        doc_urls: Optional[List[str]] = None,
-        file: Optional[Union[str, BinaryIO]] = None
+        current_context: str | None = None,
+        doc_urls: list[str] | None = None,
+        file: str | BinaryIO | None = None,
     ) -> AsyncResponse:
         """
         Generate a deep specification asynchronously for your project.
@@ -455,7 +464,7 @@ class PredevAPI:
             input_text=input_text,
             current_context=current_context,
             doc_urls=doc_urls,
-            file=file
+            file=file,
         )
 
     def get_spec_status(self, spec_id: str) -> SpecResponse:
@@ -483,15 +492,14 @@ class PredevAPI:
             self._handle_response(response)
             return response.json()
         except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {str(e)}") from e
+            raise PredevAPIError(f"Request failed: {e!s}") from e
 
     def list_specs(
         self,
-        limit: Optional[int] = None,
-        skip: Optional[int] = None,
-        endpoint: Optional[Literal['fast_spec', 'deep_spec']] = None,
-        status: Optional[Literal['pending',
-                                 'processing', 'completed', 'failed']] = None
+        limit: int | None = None,
+        skip: int | None = None,
+        endpoint: Literal["fast_spec", "deep_spec"] | None = None,
+        status: Literal["pending", "processing", "completed", "failed"] | None = None,
     ) -> ListSpecsResponse:
         """
         List all specs with optional filtering and pagination.
@@ -522,30 +530,30 @@ class PredevAPI:
         params = {}
 
         if limit is not None:
-            params['limit'] = limit
+            params["limit"] = limit
         if skip is not None:
-            params['skip'] = skip
+            params["skip"] = skip
         if endpoint is not None:
-            params['endpoint'] = endpoint
+            params["endpoint"] = endpoint
         if status is not None:
-            params['status'] = status
+            params["status"] = status
 
         try:
             response = requests.get(
-                url, headers=self.headers, params=params, timeout=60)
+                url, headers=self.headers, params=params, timeout=60
+            )
             self._handle_response(response)
             return response.json()
         except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {str(e)}") from e
+            raise PredevAPIError(f"Request failed: {e!s}") from e
 
     def find_specs(
         self,
         query: str,
-        limit: Optional[int] = None,
-        skip: Optional[int] = None,
-        endpoint: Optional[Literal['fast_spec', 'deep_spec']] = None,
-        status: Optional[Literal['pending',
-                                 'processing', 'completed', 'failed']] = None
+        limit: int | None = None,
+        skip: int | None = None,
+        endpoint: Literal["fast_spec", "deep_spec"] | None = None,
+        status: Literal["pending", "processing", "completed", "failed"] | None = None,
     ) -> ListSpecsResponse:
         """
         Search for specs using regex patterns.
@@ -574,24 +582,25 @@ class PredevAPI:
             >>> auth = client.find_specs(query='auth', status='completed')
         """
         url = f"{self.base_url}/find-specs"
-        params = {'query': query}
+        params = {"query": query}
 
         if limit is not None:
-            params['limit'] = limit
+            params["limit"] = limit
         if skip is not None:
-            params['skip'] = skip
+            params["skip"] = skip
         if endpoint is not None:
-            params['endpoint'] = endpoint
+            params["endpoint"] = endpoint
         if status is not None:
-            params['status'] = status
+            params["status"] = status
 
         try:
             response = requests.get(
-                url, headers=self.headers, params=params, timeout=60)
+                url, headers=self.headers, params=params, timeout=60
+            )
             self._handle_response(response)
             return response.json()
         except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {str(e)}") from e
+            raise PredevAPIError(f"Request failed: {e!s}") from e
 
     def get_credits_balance(self) -> CreditsBalanceResponse:
         """
@@ -615,15 +624,15 @@ class PredevAPI:
             response = requests.get(url, headers=self.headers, timeout=60)
             self._handle_response(response)
             data = response.json()
-            return CreditsBalanceResponse(success=data['success'], creditsRemaining=data['creditsRemaining'])
+            return CreditsBalanceResponse(
+                success=data["success"], creditsRemaining=data["creditsRemaining"]
+            )
         except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {str(e)}") from e
+            raise PredevAPIError(f"Request failed: {e!s}") from e
 
     def get_browser_agent(
-        self,
-        batch_id: str,
-        include_events: bool = False
-    ) -> Dict[str, Any]:
+        self, batch_id: str, include_events: bool = False
+    ) -> dict[str, Any]:
         """
         Get the status + results of a browser-agent batch by ID.
 
@@ -645,14 +654,14 @@ class PredevAPI:
             self._handle_response(response)
             return response.json()
         except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {str(e)}") from e
+            raise PredevAPIError(f"Request failed: {e!s}") from e
 
     def list_browser_agents(
         self,
-        limit: Optional[int] = None,
-        skip: Optional[int] = None,
-        status: Optional[str] = None
-    ) -> Dict[str, Any]:
+        limit: int | None = None,
+        skip: int | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any]:
         """
         List browser-agent runs for the authenticated caller. Sorted by most recent.
 
@@ -664,7 +673,7 @@ class PredevAPI:
         Returns:
             Dict with keys: batches, total, hasMore
         """
-        params: Dict[str, Any] = {}
+        params: dict[str, Any] = {}
         if limit is not None:
             params["limit"] = limit
         if skip is not None:
@@ -673,13 +682,15 @@ class PredevAPI:
             params["status"] = status
         url = f"{self.base_url}/list-browser-agents"
         try:
-            response = requests.get(url, headers=self.headers, params=params, timeout=60)
+            response = requests.get(
+                url, headers=self.headers, params=params, timeout=60
+            )
             self._handle_response(response)
             return response.json()
         except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {str(e)}") from e
+            raise PredevAPIError(f"Request failed: {e!s}") from e
 
-    def browser_agent_status(self) -> Dict[str, Any]:
+    def browser_agent_status(self) -> dict[str, Any]:
         """
         Caller's live queue snapshot. Useful for watching in-flight work
         against the per-user queue cap (1000 live tasks).
@@ -693,15 +704,15 @@ class PredevAPI:
             self._handle_response(response)
             return response.json()
         except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {str(e)}") from e
+            raise PredevAPIError(f"Request failed: {e!s}") from e
 
     def browser_agent(
         self,
-        tasks: List[Dict[str, Any]],
-        concurrency: Optional[int] = None,
+        tasks: list[dict[str, Any]],
+        concurrency: int | None = None,
         stream: bool = False,
-        run_async: bool = False
-    ) -> Union[Dict[str, Any], Iterator[Dict[str, Any]]]:
+        run_async: bool = False,
+    ) -> dict[str, Any] | Iterator[dict[str, Any]]:
         """
         Run browser-agent automation tasks - scrape data, fill forms, navigate pages.
 
@@ -744,7 +755,7 @@ class PredevAPI:
             return self._browser_agent_stream(tasks, concurrency)
 
         url = f"{self.base_url}/browser-agent"
-        payload: Dict[str, Any] = {"tasks": tasks}
+        payload: dict[str, Any] = {"tasks": tasks}
         if concurrency is not None:
             payload["concurrency"] = concurrency
         if run_async:
@@ -752,34 +763,25 @@ class PredevAPI:
 
         try:
             response = requests.post(
-                url,
-                headers=self.headers,
-                json=payload,
-                timeout=300
+                url, headers=self.headers, json=payload, timeout=300
             )
             self._handle_response(response)
             return response.json()
         except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {str(e)}") from e
+            raise PredevAPIError(f"Request failed: {e!s}") from e
 
     def _browser_agent_stream(
-        self,
-        tasks: List[Dict[str, Any]],
-        concurrency: Optional[int] = None
-    ) -> Iterator[Dict[str, Any]]:
+        self, tasks: list[dict[str, Any]], concurrency: int | None = None
+    ) -> Iterator[dict[str, Any]]:
         """SSE streaming implementation for browser_agent."""
         url = f"{self.base_url}/browser-agent"
-        payload: Dict[str, Any] = {"tasks": tasks, "stream": True}
+        payload: dict[str, Any] = {"tasks": tasks, "stream": True}
         if concurrency is not None:
             payload["concurrency"] = concurrency
 
         try:
             response = requests.post(
-                url,
-                headers=self.headers,
-                json=payload,
-                stream=True,
-                timeout=300
+                url, headers=self.headers, json=payload, stream=True, timeout=300
             )
             self._handle_response(response)
 
@@ -808,25 +810,25 @@ class PredevAPI:
                     yield {"event": current_event, "data": data}
                     current_event = ""
         except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {str(e)}") from e
+            raise PredevAPIError(f"Request failed: {e!s}") from e
 
     def _make_request(
         self,
         endpoint: str,
         input_text: str,
-        current_context: Optional[str] = None,
-        doc_urls: Optional[List[str]] = None,
-        file: Optional[Union[str, BinaryIO]] = None
+        current_context: str | None = None,
+        doc_urls: list[str] | None = None,
+        file: str | BinaryIO | None = None,
     ) -> SpecResponse:
         """Make a POST request to the API."""
         url = f"{self.base_url}{endpoint}"
 
         if file:
-            return self._make_request_with_file(url, input_text, current_context, doc_urls, file)
+            return self._make_request_with_file(
+                url, input_text, current_context, doc_urls, file
+            )
 
-        payload = {
-            "input": input_text
-        }
+        payload = {"input": input_text}
 
         if current_context is not None:
             payload["currentContext"] = current_context
@@ -836,34 +838,30 @@ class PredevAPI:
 
         try:
             response = requests.post(
-                url,
-                headers=self.headers,
-                json=payload,
-                timeout=300
+                url, headers=self.headers, json=payload, timeout=300
             )
             self._handle_response(response)
             return response.json()
         except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {str(e)}") from e
+            raise PredevAPIError(f"Request failed: {e!s}") from e
 
     def _make_request_async(
         self,
         endpoint: str,
         input_text: str,
-        current_context: Optional[str] = None,
-        doc_urls: Optional[List[str]] = None,
-        file: Optional[Union[str, BinaryIO]] = None
+        current_context: str | None = None,
+        doc_urls: list[str] | None = None,
+        file: str | BinaryIO | None = None,
     ) -> AsyncResponse:
         """Make an async POST request to the API."""
         url = f"{self.base_url}{endpoint}"
 
         if file:
-            return self._make_request_with_file_async(url, input_text, current_context, doc_urls, file)
+            return self._make_request_with_file_async(
+                url, input_text, current_context, doc_urls, file
+            )
 
-        payload = {
-            "input": input_text,
-            "async": True
-        }
+        payload = {"input": input_text, "async": True}
 
         if current_context is not None:
             payload["currentContext"] = current_context
@@ -873,31 +871,29 @@ class PredevAPI:
 
         try:
             response = requests.post(
-                url,
-                headers=self.headers,
-                json=payload,
-                timeout=300
+                url, headers=self.headers, json=payload, timeout=300
             )
             self._handle_response(response)
             return response.json()
         except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {str(e)}") from e
+            raise PredevAPIError(f"Request failed: {e!s}") from e
 
     def _make_request_with_file(
         self,
         url: str,
         input_text: str,
-        current_context: Optional[str],
-        doc_urls: Optional[List[str]],
-        file: Union[str, BinaryIO]
+        current_context: str | None,
+        doc_urls: list[str] | None,
+        file: str | BinaryIO,
     ) -> SpecResponse:
         """Make a POST request with file upload."""
-        headers = {key: value for key, value in self.headers.items()
-                   if key.lower() != "content-type"}
-
-        data = {
-            "input": input_text
+        headers = {
+            key: value
+            for key, value in self.headers.items()
+            if key.lower() != "content-type"
         }
+
+        data = {"input": input_text}
 
         if current_context is not None:
             data["currentContext"] = current_context
@@ -909,33 +905,29 @@ class PredevAPI:
 
         try:
             response = requests.post(
-                url,
-                headers=headers,
-                data=data,
-                files=files,
-                timeout=300
+                url, headers=headers, data=data, files=files, timeout=300
             )
             self._handle_response(response)
             return response.json()
         except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {str(e)}") from e
+            raise PredevAPIError(f"Request failed: {e!s}") from e
 
     def _make_request_with_file_async(
         self,
         url: str,
         input_text: str,
-        current_context: Optional[str],
-        doc_urls: Optional[List[str]],
-        file: Union[str, BinaryIO]
+        current_context: str | None,
+        doc_urls: list[str] | None,
+        file: str | BinaryIO,
     ) -> AsyncResponse:
         """Make an async POST request with file upload."""
-        headers = {key: value for key, value in self.headers.items()
-                   if key.lower() != "content-type"}
-
-        data = {
-            "input": input_text,
-            "async": "true"
+        headers = {
+            key: value
+            for key, value in self.headers.items()
+            if key.lower() != "content-type"
         }
+
+        data = {"input": input_text, "async": "true"}
 
         if current_context is not None:
             data["currentContext"] = current_context
@@ -947,21 +939,18 @@ class PredevAPI:
 
         try:
             response = requests.post(
-                url,
-                headers=headers,
-                data=data,
-                files=files,
-                timeout=300
+                url, headers=headers, data=data, files=files, timeout=300
             )
             self._handle_response(response)
             return response.json()
         except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {str(e)}") from e
+            raise PredevAPIError(f"Request failed: {e!s}") from e
 
-    def _prepare_file(self, file: Union[str, BinaryIO]) -> Dict[str, Any]:
+    def _prepare_file(self, file: str | BinaryIO) -> dict[str, Any]:
         """Prepare file for multipart upload."""
         if isinstance(file, str):
-            file_handle = open(file, "rb")
+            # requests reads and closes the handle when it sends the upload.
+            file_handle = open(file, "rb")  # noqa: SIM115
             filename = file.split("/")[-1]
             return {"file": (filename, file_handle)}
         else:
@@ -987,11 +976,9 @@ class PredevAPI:
         try:
             error_body = response.json()
             error_message = (
-                error_body.get("error")
-                or error_body.get("message")
-                or str(error_body)
+                error_body.get("error") or error_body.get("message") or str(error_body)
             )
-        except Exception:
+        except ValueError:  # not JSON
             error_message = response.text or f"HTTP {response.status_code}"
 
         # Structured `code` wins — covers SUBSCRIPTION_REQUIRED /

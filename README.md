@@ -40,6 +40,7 @@ const result = await predev.fastSpec({ input: 'Build a task management app' });
 
 Both libraries provide:
 
+- **Build with the agent** (`client.agent`): create a project from a prompt, stream the agent's work, build the plan, check status and credits
 - **Fast Spec Generation**: Comprehensive specifications quickly - perfect for MVPs and prototypes
 - **Deep Spec Generation**: Ultra-detailed specifications for complex systems with enterprise-grade depth
 - **Async Spec Generation**: Non-blocking async methods for long-running requests
@@ -139,6 +140,38 @@ status = predev.get_spec_status("spec_id")
 ```typescript
 const status = await predev.getSpecStatus("spec_id");
 ```
+
+### Build with the agent
+
+```typescript
+const { projectId } = await predev.agent.createProject({ prompt: 'A habit tracker' });
+for await (const ev of predev.agent.stream(projectId)) {
+  if (ev.event === 'message.delta') process.stdout.write(ev.data.delta);
+}
+await predev.agent.buildNext(projectId);
+console.log(await predev.agent.status(projectId));
+```
+
+```python
+project_id = predev.agent.create_project("A habit tracker")["projectId"]
+for event in predev.agent.stream(project_id):
+    if event["event"] == "message.delta":
+        print(event["data"]["delta"], end="")
+predev.agent.build_next(project_id)
+print(predev.agent.status(project_id))
+```
+
+Methods: `createProject` / `create_project`, `send`, `stream`, `buildNext` / `build_next`, `buildAll` / `build_all`, `status`, `stop`. See each package README.
+
+## 🚢 Releasing
+
+Releases publish from CI (`.github/workflows/release.yml`) when a `v*` tag is pushed:
+
+1. Bump the version in `predev-api-node/package.json`, `predev-api-python/setup.py` and `predev-api-python/predev_api/__init__.py` (all three must match), merge to `main`.
+2. Tag the merge commit and push the tag: `git tag v1.2.0 && git push origin v1.2.0`.
+3. The workflow checks the tag matches all three versions, runs `make check`, then publishes `predev-api` to npm (with provenance) and to PyPI.
+
+Repo secrets: `NPM_TOKEN` (npm automation token for `predev-api`) and `PYPI_API_TOKEN` (PyPI API token scoped to `predev-api`). `scripts/deploy.sh` remains for manual releases.
 
 ## 📖 Documentation
 

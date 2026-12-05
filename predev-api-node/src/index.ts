@@ -5,6 +5,7 @@
  */
 
 export { PredevAPI } from "./client.js";
+export { AgentClient } from "./agent.js";
 export {
 	PredevAPIError,
 	AuthenticationError,
@@ -39,4 +40,18 @@ export type {
 	BrowserAgentStreamResult,
 	BrowserAgentSSEMessage,
 	BrowserAgentStatus,
+	AgentProjectMode,
+	AgentChatMode,
+	AgentCreateProjectOptions,
+	AgentProject,
+	AgentSendOptions,
+	AgentMessageAccepted,
+	AgentBuildNextOptions,
+	AgentBuildAllOptions,
+	AgentBuildAccepted,
+	AgentFeatureStatus,
+	AgentStatus,
+	AgentStopResult,
+	AgentStreamOptions,
+	AgentEvent,
 } from "./types.js";
