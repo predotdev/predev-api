@@ -1,0 +1,83 @@
+# Publish both SDKs when a version tag is pushed: `git tag v1.2.0 && git push origin v1.2.0`.
+# The tag must match the version in predev-api-node/package.json,
+# predev-api-python/setup.py and predev_api/__init__.py, or nothing publishes.
+# Secrets: NPM_TOKEN (npm automation token), PYPI_API_TOKEN (PyPI API token).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v10.0.1
+      - id: version
+        name: Tag matches every package version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          node_v=$(node -p "require('./predev-api-node/package.json').version")
+          py_setup=$(sed -n 's/.*version="\([^"]*\)".*/\1/p' predev-api-python/setup.py | head -1)
+          py_init=$(sed -n 's/^__version__ = "\([^"]*\)"/\1/p' predev-api-python/predev_api/__init__.py)
+          echo "tag=$tag node=$node_v setup.py=$py_setup __init__=$py_init"
+          if [ "$tag" != "$node_v" ] || [ "$tag" != "$py_setup" ] || [ "$tag" != "$py_init" ]; then
+            echo "::error::tag v$tag does not match the package versions"
+            exit 1
+          fi
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+      - run: make check
+
+  npm:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # npm provenance
+    defaults:
+      run:
+        working-directory: predev-api-node
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  pypi:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist + wheel
+        working-directory: predev-api-python
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: predev-api-python/dist
+          password: ${{ secrets.PYPI_API_TOKEN }}
