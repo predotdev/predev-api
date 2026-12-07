@@ -1,7 +1,8 @@
 # Publish both SDKs when a version tag is pushed: `git tag v1.2.0 && git push origin v1.2.0`.
 # The tag must match the version in predev-api-node/package.json,
 # predev-api-python/setup.py and predev_api/__init__.py, or nothing publishes.
-# Secrets: NPM_TOKEN (npm automation token), PYPI_API_TOKEN (PyPI API token).
+# npm publishes through trusted publishing (OIDC, set on npmjs.com for this repo + release.yml): no token.
+# PyPI publishes with the PYPI_API_TOKEN repo secret.
 name: release
 
 on:
@@ -44,7 +45,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      id-token: write # npm provenance
+      id-token: write # npm trusted publishing + provenance
     defaults:
       run:
         working-directory: predev-api-node
@@ -52,14 +53,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           registry-url: https://registry.npmjs.org
+      - run: npm install -g npm@11 # trusted publishing needs npm >= 11.5.1
       - run: npm ci
       - run: npm test
       - run: npm run build
       - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   pypi:
     needs: verify
