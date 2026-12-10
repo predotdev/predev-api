@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import math
 
 from predev_api import verify_webhook_signature
 
@@ -72,3 +73,65 @@ def test_verify_rejects_tampered_wrong_secret_and_malformed():
     assert not verify_webhook_signature(BODY, "sha256=not-hex", SECRET)
     assert not verify_webhook_signature(BODY, f"t=abc,v1={'a' * 64}", SECRET)
     assert not verify_webhook_signature(BODY, header, "")
+
+
+def test_verify_tolerance_zero_negative_nan_and_inf():
+    ts = 1_700_000_000
+    header = sign_timestamped(BODY, SECRET, ts)
+    # tolerance_seconds=0 enforces exact timestamp match (does NOT disable replay check)
+    assert verify_webhook_signature(
+        BODY, header, SECRET, tolerance_seconds=0, now_seconds=ts
+    )
+    assert not verify_webhook_signature(
+        BODY, header, SECRET, tolerance_seconds=0, now_seconds=ts + 1
+    )
+    assert not verify_webhook_signature(
+        BODY, header, SECRET, tolerance_seconds=0, now_seconds=ts - 1
+    )
+
+    # Negative, NaN, and bool tolerances are invalid and rejected
+    assert not verify_webhook_signature(
+        BODY, header, SECRET, tolerance_seconds=-1, now_seconds=ts
+    )
+    assert not verify_webhook_signature(
+        BODY, header, SECRET, tolerance_seconds=-math.inf, now_seconds=ts
+    )
+    assert not verify_webhook_signature(
+        BODY, header, SECRET, tolerance_seconds=math.nan, now_seconds=ts
+    )
+    assert not verify_webhook_signature(
+        BODY, header, SECRET, tolerance_seconds=False, now_seconds=ts
+    )
+
+    # Positive infinity explicitly disables replay check
+    assert verify_webhook_signature(
+        BODY, header, SECRET, tolerance_seconds=math.inf, now_seconds=ts + 100_000
+    )
+
+
+def test_verify_rejects_unicode_digits_in_timestamp():
+    valid_hex = "a" * 64
+    # '²'.isdigit() is True in Python, but int('²') raises ValueError if unchecked
+    assert not verify_webhook_signature(BODY, f"t=²,v1={valid_hex}", SECRET)
+    assert not verify_webhook_signature(BODY, f"t=١٧٠٠٠٠٠٠٠٠,v1={valid_hex}", SECRET)
+
+
+def test_verify_rejects_duplicate_timestamp_fields():
+    ts = 1_700_000_000
+    valid = hmac.new(
+        SECRET.encode("utf-8"), f"{ts}.{BODY}".encode(), hashlib.sha256
+    ).hexdigest()
+    assert not verify_webhook_signature(
+        BODY, f"t={ts},t={ts},v1={valid}", SECRET, now_seconds=ts
+    )
+    assert not verify_webhook_signature(
+        BODY, f"t={ts - 9999},t={ts},v1={valid}", SECRET, now_seconds=ts
+    )
+
+
+def test_verify_rejects_non_string_header_or_secret():
+    header = sign_sha256(BODY, SECRET)
+    assert not verify_webhook_signature(BODY, [header], SECRET)  # type: ignore[arg-type]
+    assert not verify_webhook_signature(BODY, 123, SECRET)  # type: ignore[arg-type]
+    assert not verify_webhook_signature(BODY, header, None)  # type: ignore[arg-type]
+    assert not verify_webhook_signature(BODY, header, [SECRET])  # type: ignore[arg-type]

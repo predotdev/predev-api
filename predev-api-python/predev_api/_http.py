@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -62,6 +63,8 @@ def parse_retry_after_seconds(response: requests.Response) -> float | None:
             seconds = max(0.0, dt.timestamp() - time.time())
         except (TypeError, ValueError):
             return None
+    if not math.isfinite(seconds):
+        return None
     if seconds < 0:
         return 0.0
     return min(seconds, MAX_RETRY_DELAY)

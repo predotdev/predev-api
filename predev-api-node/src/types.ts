@@ -862,7 +862,7 @@ export interface AgentTestWebhookResult {
 }
 
 export interface VerifyWebhookSignatureOptions {
-	/** Maximum allowed age (in seconds) for timestamped `t=...,v1=...` headers. Set to `null` or `0` to skip replay-window checks. Default: 300. */
+	/** Maximum allowed age (in seconds) for timestamped `t=...,v1=...` headers. `0` enforces exact timestamp match; negative values are rejected; set to `null` (or `Infinity`) to skip replay-window checks. Default: 300. */
 	toleranceSeconds?: number | null;
 	/** Override current Unix timestamp (seconds) for deterministic testing. */
 	nowSeconds?: number;

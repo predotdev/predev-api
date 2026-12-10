@@ -27,11 +27,18 @@ function safeHexEqual(a: string, b: string): boolean {
  */
 export function verifyWebhookSignature(
 	rawBody: string | Buffer | Uint8Array,
-	signatureHeader: string | null | undefined,
+	signatureHeader: string | string[] | null | undefined,
 	secret: string,
 	options?: VerifyWebhookSignatureOptions
 ): boolean {
-	if (!signatureHeader || !secret) return false;
+	if (
+		typeof signatureHeader !== "string" ||
+		typeof secret !== "string" ||
+		!signatureHeader ||
+		!secret
+	) {
+		return false;
+	}
 
 	const header = signatureHeader.trim();
 	if (!header) return false;
@@ -55,6 +62,7 @@ export function verifyWebhookSignature(
 			const key = trimmed.slice(0, eqIdx).trim();
 			const val = trimmed.slice(eqIdx + 1).trim();
 			if (key === "t") {
+				if (timestamp !== undefined) return false;
 				if (!/^\d+$/.test(val)) return false;
 				timestamp = Number.parseInt(val, 10);
 			} else if (key === "v1" && val) {
@@ -62,7 +70,11 @@ export function verifyWebhookSignature(
 			}
 		}
 
-		if (timestamp === undefined || !Number.isFinite(timestamp) || signatures.length === 0) {
+		if (
+			timestamp === undefined ||
+			!Number.isSafeInteger(timestamp) ||
+			signatures.length === 0
+		) {
 			return false;
 		}
 
@@ -70,10 +82,18 @@ export function verifyWebhookSignature(
 			options?.toleranceSeconds === undefined
 				? DEFAULT_TOLERANCE_SECONDS
 				: options.toleranceSeconds;
-		if (tolerance !== null && tolerance > 0) {
-			const now = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
-			if (Math.abs(now - timestamp) > tolerance) {
+		if (tolerance !== null) {
+			if (typeof tolerance !== "number" || Number.isNaN(tolerance) || tolerance < 0) {
 				return false;
+			}
+			if (Number.isFinite(tolerance)) {
+				const now = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
+				if (typeof now !== "number" || !Number.isFinite(now)) {
+					return false;
+				}
+				if (Math.abs(now - timestamp) > tolerance) {
+					return false;
+				}
 			}
 		}
 
