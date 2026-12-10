@@ -437,6 +437,42 @@ class TestTransportHardening:
         assert res["id"] == "b1"
         assert mock_post.call_count == 2
         mock_sleep.assert_called_once()
+        r502.close.assert_called_once()
+        r200.close.assert_not_called()
+
+    @patch("predev_api.client.time.sleep")
+    @patch("predev_api.client.requests.get")
+    def test_closes_retried_responses_and_ignores_non_finite_retry_after(
+        self, mock_get, mock_sleep
+    ):
+        from predev_api._http import parse_retry_after_seconds
+
+        r503_nan = Mock(status_code=503, headers={"Retry-After": "nan"})
+        r503_nan.json.return_value = {"error": "Unavailable"}
+        r429_inf = Mock(status_code=429, headers={"Retry-After": "inf"})
+        r429_inf.json.return_value = {"error": "Rate limited"}
+        r502_neginf = Mock(status_code=502, headers={"Retry-After": "-Infinity"})
+        r200 = Mock(status_code=200, headers={})
+        r200.json.return_value = {"success": True, "creditsRemaining": 77}
+
+        assert parse_retry_after_seconds(r503_nan) is None
+        assert parse_retry_after_seconds(r429_inf) is None
+        assert parse_retry_after_seconds(r502_neginf) is None
+
+        mock_get.side_effect = [r503_nan, r429_inf, r200]
+        client = PredevAPI(api_key="test_key", retries=2)
+        res = client.get_credits_balance()
+
+        assert res.creditsRemaining == 77
+        assert mock_get.call_count == 3
+        r503_nan.close.assert_called_once()
+        r429_inf.close.assert_called_once()
+        r200.close.assert_not_called()
+        # Fell back to exponential backoff (0.25s, 0.5s) instead of nan/inf
+        assert [c.args[0] for c in mock_sleep.call_args_list] == [
+            pytest.approx(0.25),
+            pytest.approx(0.5),
+        ]
 
 
 class TestMultipartFileUploadFix:

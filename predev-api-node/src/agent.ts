@@ -60,6 +60,47 @@ import {
 
 export { errorFromResponse };
 
+export const SSE_RECONNECT_BASE_DELAY_MS = 250;
+export const SSE_RECONNECT_MAX_DELAY_MS = 5_000;
+export const SSE_STABLE_CONNECTION_MS = 5_000;
+
+const NON_MEANINGFUL_SSE_EVENTS = new Set([
+	"heartbeat",
+	"ping",
+	"keepalive",
+	"cursor",
+]);
+
+/** Compute capped exponential backoff with equal jitter for SSE reconnects. */
+export function computeReconnectDelayMs(
+	attempt: number,
+	baseDelayMs: number = SSE_RECONNECT_BASE_DELAY_MS,
+	maxDelayMs: number = SSE_RECONNECT_MAX_DELAY_MS,
+	randomFn: () => number = Math.random
+): number {
+	const expDelay = Math.min(baseDelayMs * Math.pow(2, attempt), maxDelayMs);
+	const jitter = 0.5 + 0.5 * randomFn();
+	return Math.round(expDelay * jitter);
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
+	if (signal?.aborted) return Promise.resolve(false);
+	if (ms <= 0) return Promise.resolve(true);
+	return new Promise<boolean>((resolve) => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			resolve(false);
+		};
+		const timer = setTimeout(() => {
+			if (signal) signal.removeEventListener("abort", onAbort);
+			resolve(true);
+		}, ms);
+		if (signal) {
+			signal.addEventListener("abort", onAbort, { once: true });
+		}
+	});
+}
+
 /** What the namespace needs from the client. */
 export interface AgentTransport {
 	baseUrl: string;
@@ -694,15 +735,25 @@ export class AgentClient {
 				);
 			} catch (error) {
 				if (options.signal?.aborted) return;
-				if (reconnects++ < maxReconnects) continue;
-				throw new PredevAPIError(
-					`Request failed: ${
-						error instanceof Error ? error.message : String(error)
-					}`
-				);
+				if (reconnects >= maxReconnects) {
+					throw new PredevAPIError(
+						`Request failed: ${
+							error instanceof Error ? error.message : String(error)
+						}`
+					);
+				}
+				const delayMs = computeReconnectDelayMs(reconnects);
+				reconnects += 1;
+				if (!(await sleepWithAbort(delayMs, options.signal))) return;
+				continue;
 			}
 			if (!response.ok) throw await errorFromResponse(response);
 			if (!response.body) throw new PredevAPIError("No response body");
+
+			const connectedAt = Date.now();
+			let receivedMeaningfulEvent = false;
+			let streamError: unknown;
+			let hasStreamError = false;
 
 			try {
 				for await (const frame of parseSSE(response.body)) {
@@ -714,7 +765,7 @@ export class AgentClient {
 					}
 					if (frame.event === "error") {
 						if (yieldErrors) {
-							reconnects = 0;
+							receivedMeaningfulEvent = true;
 							yield { event: "error", data } as AgentEvent;
 							continue;
 						}
@@ -726,24 +777,46 @@ export class AgentClient {
 						);
 					}
 					if (frame.event === "cursor" && data?.cursor) cursor = data.cursor;
-					reconnects = 0;
+					if (!NON_MEANINGFUL_SSE_EVENTS.has(frame.event)) {
+						receivedMeaningfulEvent = true;
+					}
 					yield { event: frame.event, data } as AgentEvent;
 					if (frame.event === "done" && untilDone) return;
 				}
 			} catch (error) {
 				if (error instanceof PredevAPIError) throw error;
+				await response.body?.cancel?.().catch(() => {});
 				if (options.signal?.aborted) return;
-				if (reconnects++ >= maxReconnects) {
+				streamError = error;
+				hasStreamError = true;
+			}
+
+			if (options.signal?.aborted) return;
+
+			if (
+				receivedMeaningfulEvent ||
+				Date.now() - connectedAt >= SSE_STABLE_CONNECTION_MS
+			) {
+				reconnects = 0;
+			}
+
+			if (hasStreamError) {
+				if (reconnects >= maxReconnects) {
 					throw new PredevAPIError(
 						`Stream failed: ${
-							error instanceof Error ? error.message : String(error)
+							streamError instanceof Error
+								? streamError.message
+								: String(streamError)
 						}`
 					);
 				}
-				continue;
+			} else if (reconnects >= maxReconnects) {
+				return;
 			}
-			// The server closed the stream cleanly: reconnect from the cursor.
-			if (options.signal?.aborted || reconnects++ >= maxReconnects) return;
+
+			const delayMs = computeReconnectDelayMs(reconnects);
+			reconnects += 1;
+			if (!(await sleepWithAbort(delayMs, options.signal))) return;
 		}
 	}
 }

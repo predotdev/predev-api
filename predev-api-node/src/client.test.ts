@@ -540,6 +540,77 @@ describe("PredevAPI", () => {
 				/Request failed:.*timed out/
 			);
 		});
+
+		it("cancels/drains response body before retrying a 429/5xx response", async () => {
+			const cancel503 = vi.fn().mockResolvedValue(undefined);
+			const cancel429 = vi.fn().mockRejectedValue(new Error("already disturbed"));
+
+			(global.fetch as any)
+				.mockResolvedValueOnce({
+					ok: false,
+					status: 503,
+					headers: new Headers({ "Retry-After": "0" }),
+					body: { cancel: cancel503 },
+					json: async () => ({ error: "Unavailable" }),
+				})
+				.mockResolvedValueOnce({
+					ok: false,
+					status: 429,
+					headers: new Headers({ "Retry-After": "0" }),
+					body: { cancel: cancel429 },
+					json: async () => ({ error: "Rate limited" }),
+				})
+				.mockResolvedValueOnce({
+					ok: true,
+					status: 200,
+					json: async () => ({ success: true, creditsRemaining: 42 }),
+				});
+
+			const client = new PredevAPI({ apiKey: "test_key", retries: 2 });
+			const res = await client.getCreditsBalance();
+			expect(res.creditsRemaining).toBe(42);
+			expect(cancel503).toHaveBeenCalledTimes(1);
+			expect(cancel429).toHaveBeenCalledTimes(1);
+		});
+
+		it("ignores non-finite and whitespace-only Retry-After headers", async () => {
+			vi.useFakeTimers();
+			const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+			try {
+				(global.fetch as any)
+					.mockResolvedValueOnce({
+						ok: false,
+						status: 503,
+						headers: new Headers({ "Retry-After": "NaN" }),
+						json: async () => ({ error: "Unavailable" }),
+					})
+					.mockResolvedValueOnce({
+						ok: false,
+						status: 429,
+						headers: new Headers({ "Retry-After": "   " }),
+						json: async () => ({ error: "Rate limited" }),
+					})
+					.mockResolvedValueOnce({
+						ok: true,
+						status: 200,
+						json: async () => ({ success: true, creditsRemaining: 99 }),
+					});
+
+				const client = new PredevAPI({ apiKey: "test_key", retries: 2 });
+				const promise = client.getCreditsBalance();
+				await vi.runAllTimersAsync();
+				const res = await promise;
+				expect(res.creditsRemaining).toBe(99);
+				// Exponential backoff (250ms, 500ms) instead of 0ms or NaN
+				const backoffDelays = setTimeoutSpy.mock.calls
+					.map((c) => c[1])
+					.filter((d) => d === 250 || d === 500);
+				expect(backoffDelays).toEqual([250, 500]);
+			} finally {
+				setTimeoutSpy.mockRestore();
+				vi.useRealTimers();
+			}
+		});
 	});
 
 	describe("getPlan", () => {

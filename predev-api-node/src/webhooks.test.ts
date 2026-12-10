@@ -84,4 +84,84 @@ describe("verifyWebhookSignature", () => {
 		expect(verifyWebhookSignature(BODY, "t=abc,v1=" + "a".repeat(64), SECRET)).toBe(false);
 		expect(verifyWebhookSignature(BODY, header, "")).toBe(false);
 	});
+
+	it("enforces toleranceSeconds: 0 and rejects negative or NaN tolerance", () => {
+		const ts = 1_700_000_000;
+		const header = signTimestamped(BODY, SECRET, ts);
+		// toleranceSeconds: 0 requires exact timestamp match (does NOT disable replay check)
+		expect(
+			verifyWebhookSignature(BODY, header, SECRET, {
+				nowSeconds: ts,
+				toleranceSeconds: 0,
+			})
+		).toBe(true);
+		expect(
+			verifyWebhookSignature(BODY, header, SECRET, {
+				nowSeconds: ts + 1,
+				toleranceSeconds: 0,
+			})
+		).toBe(false);
+		expect(
+			verifyWebhookSignature(BODY, header, SECRET, {
+				nowSeconds: ts - 1,
+				toleranceSeconds: 0,
+			})
+		).toBe(false);
+
+		// Negative or NaN tolerance is invalid and rejected
+		expect(
+			verifyWebhookSignature(BODY, header, SECRET, {
+				nowSeconds: ts,
+				toleranceSeconds: -1,
+			})
+		).toBe(false);
+		expect(
+			verifyWebhookSignature(BODY, header, SECRET, {
+				nowSeconds: ts,
+				toleranceSeconds: Number.NEGATIVE_INFINITY,
+			})
+		).toBe(false);
+		expect(
+			verifyWebhookSignature(BODY, header, SECRET, {
+				nowSeconds: ts,
+				toleranceSeconds: Number.NaN,
+			})
+		).toBe(false);
+
+		// Positive Infinity explicitly disables replay window check
+		expect(
+			verifyWebhookSignature(BODY, header, SECRET, {
+				nowSeconds: ts + 100_000,
+				toleranceSeconds: Number.POSITIVE_INFINITY,
+			})
+		).toBe(true);
+	});
+
+	it("rejects duplicate t= fields in signature header", () => {
+		const ts = 1_700_000_000;
+		const validHex = createHmac("sha256", SECRET)
+			.update(`${ts}.${BODY}`)
+			.digest("hex");
+		expect(
+			verifyWebhookSignature(BODY, `t=${ts},t=${ts},v1=${validHex}`, SECRET, {
+				nowSeconds: ts,
+			})
+		).toBe(false);
+		expect(
+			verifyWebhookSignature(
+				BODY,
+				`t=${ts - 9999},t=${ts},v1=${validHex}`,
+				SECRET,
+				{ nowSeconds: ts }
+			)
+		).toBe(false);
+	});
+
+	it("rejects non-string signature headers (e.g. Express string[]) and non-string secrets", () => {
+		const header = signSha256(BODY, SECRET);
+		expect(verifyWebhookSignature(BODY, [header], SECRET)).toBe(false);
+		expect(verifyWebhookSignature(BODY, 123 as any, SECRET)).toBe(false);
+		expect(verifyWebhookSignature(BODY, header, null as any)).toBe(false);
+		expect(verifyWebhookSignature(BODY, header, [SECRET] as any)).toBe(false);
+	});
 });

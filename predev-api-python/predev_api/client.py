@@ -379,6 +379,7 @@ class PredevAPI:
                 delay = compute_backoff_seconds(
                     attempt, response, DEFAULT_RETRY_BASE_DELAY
                 )
+                response.close()
                 if delay > 0:
                     time.sleep(delay)
                 attempt += 1
@@ -594,8 +595,8 @@ class PredevAPI:
                 stream=True,
                 timeout=(10, self.timeout),
             )
-            self._handle_response(response)
             try:
+                self._handle_response(response)
                 for frame in parse_sse(response.iter_lines(decode_unicode=True)):
                     try:
                         data = json.loads(frame["data"])
@@ -696,8 +697,8 @@ class PredevAPI:
                 stream=True,
                 timeout=max(self.timeout, 300.0),
             )
-            self._handle_response(response)
             try:
+                self._handle_response(response)
                 for frame in parse_sse(response.iter_lines(decode_unicode=True)):
                     try:
                         data = json.loads(frame["data"])

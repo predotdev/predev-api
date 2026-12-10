@@ -10,6 +10,7 @@ method calls the Agent API (``/agent/projects/...``) with the client's API key.
 from __future__ import annotations
 
 import json
+import random
 import time
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
@@ -38,6 +39,23 @@ AgentSprintStatus = Literal[
     "queued", "running", "paused", "done", "failed", "cancelled"
 ]
 AgentCommandName = Literal["compact", "context", "btw", "review", "security-review"]
+
+SSE_RECONNECT_BASE_DELAY: float = 0.25
+SSE_RECONNECT_MAX_DELAY: float = 5.0
+SSE_STABLE_CONNECTION_SECONDS: float = 5.0
+_NON_MEANINGFUL_SSE_EVENTS: frozenset[str] = frozenset(
+    {"heartbeat", "ping", "keepalive", "cursor"}
+)
+
+
+def _compute_reconnect_delay(
+    attempt: int,
+    base_delay: float = SSE_RECONNECT_BASE_DELAY,
+    max_delay: float = SSE_RECONNECT_MAX_DELAY,
+) -> float:
+    """Compute capped exponential backoff with equal jitter for SSE reconnects."""
+    exp_delay = min(base_delay * (2**attempt), max_delay)
+    return exp_delay * (0.5 + 0.5 * random.random())
 
 
 class AgentMessageDeltaData(TypedDict, total=False):
@@ -418,6 +436,7 @@ class AgentClient:
                 delay = compute_backoff_seconds(
                     attempt, response, DEFAULT_RETRY_BASE_DELAY
                 )
+                response.close()
                 if delay > 0:
                     time.sleep(delay)
                 attempt += 1
@@ -816,12 +835,19 @@ class AgentClient:
                     timeout=(10, self._timeout()),
                 )
             except requests.RequestException as e:
-                if reconnects < max_reconnects:
-                    reconnects += 1
-                    continue
-                raise PredevAPIError(f"Request failed: {e}") from e
-            _raise_for_response(response)
+                if reconnects >= max_reconnects:
+                    raise PredevAPIError(f"Request failed: {e}") from e
+                delay = _compute_reconnect_delay(reconnects)
+                reconnects += 1
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+
+            connected_at = time.monotonic()
+            received_meaningful_event = False
+            stream_error: requests.RequestException | None = None
             try:
+                _raise_for_response(response)
                 for frame in parse_sse(response.iter_lines(decode_unicode=True)):
                     try:
                         data = json.loads(frame["data"])
@@ -829,7 +855,7 @@ class AgentClient:
                         continue
                     if frame["event"] == "error":
                         if yield_errors:
-                            reconnects = 0
+                            received_meaningful_event = True
                             yield {"event": "error", "data": data}  # type: ignore[misc]
                             continue
                         raise exception_for_code(
@@ -842,18 +868,31 @@ class AgentClient:
                         )
                     if frame["event"] == "cursor" and data.get("cursor"):
                         cursor = data["cursor"]
-                    reconnects = 0
+                    if frame["event"] not in _NON_MEANINGFUL_SSE_EVENTS:
+                        received_meaningful_event = True
                     yield {"event": frame["event"], "data": data}  # type: ignore[misc]
                     if frame["event"] == "done" and until_done:
                         return
             except requests.RequestException as e:
-                if reconnects >= max_reconnects:
-                    raise PredevAPIError(f"Stream failed: {e}") from e
-                reconnects += 1
-                continue
+                stream_error = e
             finally:
                 response.close()
-            # The server closed the stream cleanly: reconnect from the cursor.
-            if reconnects >= max_reconnects:
+
+            if (
+                received_meaningful_event
+                or (time.monotonic() - connected_at) >= SSE_STABLE_CONNECTION_SECONDS
+            ):
+                reconnects = 0
+
+            if stream_error is not None:
+                if reconnects >= max_reconnects:
+                    raise PredevAPIError(
+                        f"Stream failed: {stream_error}"
+                    ) from stream_error
+            elif reconnects >= max_reconnects:
                 return
+
+            delay = _compute_reconnect_delay(reconnects)
             reconnects += 1
+            if delay > 0:
+                time.sleep(delay)

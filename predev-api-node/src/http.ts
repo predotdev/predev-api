@@ -48,11 +48,13 @@ function sleep(ms: number): Promise<void> {
 function parseRetryAfterMs(response: Response): number | undefined {
 	const raw = response.headers?.get?.("retry-after");
 	if (!raw) return undefined;
-	const seconds = Number(raw);
+	const trimmed = raw.trim();
+	if (!trimmed) return undefined;
+	const seconds = Number(trimmed);
 	if (Number.isFinite(seconds) && seconds >= 0) {
 		return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS);
 	}
-	const dateMs = Date.parse(raw);
+	const dateMs = Date.parse(trimmed);
 	if (Number.isFinite(dateMs)) {
 		return Math.min(Math.max(0, dateMs - Date.now()), MAX_RETRY_DELAY_MS);
 	}
@@ -154,6 +156,7 @@ export async function fetchWithRetry(
 			RETRYABLE_STATUS_CODES.has(response.status)
 		) {
 			const delayMs = computeBackoffMs(attempt, baseDelayMs, response);
+			await response.body?.cancel?.().catch(() => {});
 			if (delayMs > 0) await sleep(delayMs);
 			continue;
 		}

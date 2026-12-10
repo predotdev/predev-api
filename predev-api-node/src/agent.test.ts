@@ -4,7 +4,7 @@
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { PredevAPI } from "./client";
-import { parseSSE } from "./agent";
+import { parseSSE, computeReconnectDelayMs, SSE_RECONNECT_MAX_DELAY_MS } from "./agent";
 import { AuthenticationError, InsufficientCreditsError, PredevAPIError, RateLimitError } from "./exceptions";
 
 const fetchMock = vi.fn();
@@ -289,6 +289,130 @@ describe("client.agent", () => {
 		const deltaEv = events[3];
 		if (deltaEv.event === "message.delta") {
 			expect(deltaEv.data.subAgentId).toBe("sub-1");
+		}
+	});
+
+	it("computeReconnectDelayMs applies capped exponential backoff with jitter", () => {
+		// Lower bound (rand = 0 -> 0.5x) and upper bound (rand = 1 -> 1.0x)
+		expect(computeReconnectDelayMs(0, 250, 5000, () => 0)).toBe(125);
+		expect(computeReconnectDelayMs(0, 250, 5000, () => 1)).toBe(250);
+		expect(computeReconnectDelayMs(1, 250, 5000, () => 1)).toBe(500);
+		expect(computeReconnectDelayMs(2, 250, 5000, () => 1)).toBe(1000);
+		expect(computeReconnectDelayMs(3, 250, 5000, () => 1)).toBe(2000);
+		expect(computeReconnectDelayMs(4, 250, 5000, () => 1)).toBe(4000);
+		expect(computeReconnectDelayMs(5, 250, 5000, () => 1)).toBe(SSE_RECONNECT_MAX_DELAY_MS);
+		expect(computeReconnectDelayMs(10, 250, 5000, () => 0)).toBe(2500);
+		expect(computeReconnectDelayMs(10, 250, 5000, () => 1)).toBe(5000);
+	});
+
+	it("stream applies exponential backoff + jitter and does not reset reconnects on heartbeat/cursor loops", async () => {
+		vi.useFakeTimers();
+		const randomSpy = vi.spyOn(Math, "random").mockReturnValue(1);
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+		try {
+			// Server repeatedly emits only cursor + heartbeat and immediately closes (<5s)
+			fetchMock
+				.mockResolvedValueOnce(sse('event: cursor\ndata: {"cursor":"c1"}\n\nevent: heartbeat\ndata: {}\n\n'))
+				.mockResolvedValueOnce(sse('event: heartbeat\ndata: {}\n\n'))
+				.mockResolvedValueOnce(sse('event: ping\ndata: {}\n\n'))
+				.mockResolvedValueOnce(sse('event: cursor\ndata: {"cursor":"c2"}\n\n'));
+
+			const events: string[] = [];
+			const run = (async () => {
+				for await (const ev of client().agent.stream("p1", { maxReconnects: 3 })) {
+					events.push(ev.event);
+				}
+			})();
+
+			await vi.runAllTimersAsync();
+			await run;
+
+			// Stopped after initial attempt + 3 reconnects (4 total fetches)
+			expect(fetchMock).toHaveBeenCalledTimes(4);
+			expect(events).toEqual(["cursor", "heartbeat", "heartbeat", "ping", "cursor"]);
+			const delays = setTimeoutSpy.mock.calls.map((call) => call[1]);
+			expect(delays).toEqual([250, 500, 1000]);
+		} finally {
+			setTimeoutSpy.mockRestore();
+			randomSpy.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
+	it("stream resets reconnect counter after a meaningful event or stable (>5s) connection", async () => {
+		vi.useFakeTimers();
+		const randomSpy = vi.spyOn(Math, "random").mockReturnValue(1);
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+		try {
+			// 1. Fail to connect (reconnects 0 -> 1, delay 250ms)
+			// 2. Connect + emit meaningful event, then close (resets reconnects -> 0, delay 250ms)
+			// 3. Connect + stay open >5s with only heartbeat, then close (resets reconnects -> 0, delay 250ms)
+			// 4. Connect + emit done
+			const slowHeartbeatBody = new ReadableStream<Uint8Array>({
+				start(controller) {
+					const enc = new TextEncoder();
+					controller.enqueue(enc.encode('event: heartbeat\ndata: {}\n\n'));
+					setTimeout(() => {
+						controller.close();
+					}, 5_500);
+				},
+			});
+
+			fetchMock
+				.mockRejectedValueOnce(new Error("ECONNRESET"))
+				.mockResolvedValueOnce(sse('event: message.delta\ndata: {"messageId":"m1","delta":"hi"}\n\n'))
+				.mockResolvedValueOnce({ ok: true, status: 200, body: slowHeartbeatBody } as unknown as Response)
+				.mockResolvedValueOnce(sse('event: done\ndata: {"state":"idle"}\n\n'));
+
+			const events: string[] = [];
+			const run = (async () => {
+				for await (const ev of client().agent.stream("p1", { maxReconnects: 1 })) {
+					events.push(ev.event);
+				}
+			})();
+
+			await vi.runAllTimersAsync();
+			await run;
+
+			expect(fetchMock).toHaveBeenCalledTimes(4);
+			expect(events).toEqual(["message.delta", "heartbeat", "done"]);
+			// All three reconnect sleeps stayed at base 250ms (plus the 5500ms stream timer)
+			const reconnectDelays = setTimeoutSpy.mock.calls
+				.map((call) => call[1])
+				.filter((d) => d !== 5_500);
+			expect(reconnectDelays).toEqual([250, 250, 250]);
+		} finally {
+			setTimeoutSpy.mockRestore();
+			randomSpy.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
+	it("stream stops promptly when aborted during reconnect backoff", async () => {
+		vi.useFakeTimers();
+		const randomSpy = vi.spyOn(Math, "random").mockReturnValue(1);
+		try {
+			fetchMock.mockRejectedValueOnce(new Error("ECONNREFUSED"));
+			const ac = new AbortController();
+			const events: string[] = [];
+			const run = (async () => {
+				for await (const ev of client().agent.stream("p1", {
+					maxReconnects: 5,
+					signal: ac.signal,
+				})) {
+					events.push(ev.event);
+				}
+			})();
+
+			await vi.advanceTimersByTimeAsync(50);
+			ac.abort();
+			await run;
+
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			expect(events).toEqual([]);
+		} finally {
+			randomSpy.mockRestore();
+			vi.useRealTimers();
 		}
 	});
 });

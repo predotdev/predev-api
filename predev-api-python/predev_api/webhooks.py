@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import re
 import time
 
@@ -22,7 +23,7 @@ def verify_webhook_signature(
     signature_header: str | None,
     secret: str,
     *,
-    tolerance_seconds: int | None = DEFAULT_TOLERANCE_SECONDS,
+    tolerance_seconds: float | None = DEFAULT_TOLERANCE_SECONDS,
     now_seconds: float | None = None,
 ) -> bool:
     """Verify a Pre.dev webhook HMAC-SHA256 signature in constant time.
@@ -30,9 +31,13 @@ def verify_webhook_signature(
     Supports both Pre.dev signature header formats:
     - ``sha256=<hex>`` (HMAC-SHA256 of the raw request body, e.g. ``X-Predev-Signature``)
     - ``t=<unix_seconds>,v1=<hex>`` (timestamped signature over ``<t>.<raw_body>``,
-      checked against ``tolerance_seconds`` — default 300s)
+      checked against ``tolerance_seconds`` — default 300s; ``0`` enforces exact
+      timestamp match; negative values are rejected; pass ``None`` or ``math.inf``
+      to disable replay-window checks)
     - bare 64-character hex digest of ``raw_body``
     """
+    if not isinstance(signature_header, str) or not isinstance(secret, str):
+        return False
     if not signature_header or not secret:
         return False
 
@@ -56,7 +61,9 @@ def verify_webhook_signature(
             key = key.strip()
             val = val.strip()
             if key == "t":
-                if not val.isdigit():
+                if timestamp is not None:
+                    return False
+                if not (val.isascii() and val.isdigit()):
                     return False
                 timestamp = int(val)
             elif key == "v1" and val:
@@ -65,10 +72,24 @@ def verify_webhook_signature(
         if timestamp is None or not signatures:
             return False
 
-        if tolerance_seconds is not None and tolerance_seconds > 0:
-            now = now_seconds if now_seconds is not None else time.time()
-            if abs(now - timestamp) > tolerance_seconds:
+        if tolerance_seconds is not None:
+            if (
+                isinstance(tolerance_seconds, bool)
+                or not isinstance(tolerance_seconds, (int, float))
+                or math.isnan(tolerance_seconds)
+                or tolerance_seconds < 0
+            ):
                 return False
+            if math.isfinite(tolerance_seconds):
+                now = now_seconds if now_seconds is not None else time.time()
+                if (
+                    isinstance(now, bool)
+                    or not isinstance(now, (int, float))
+                    or not math.isfinite(now)
+                ):
+                    return False
+                if abs(now - timestamp) > tolerance_seconds:
+                    return False
 
         signed_payload = f"{timestamp}.".encode() + body_bytes
         expected = hmac.new(secret_bytes, signed_payload, hashlib.sha256).hexdigest()

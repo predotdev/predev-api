@@ -11,7 +11,11 @@ from predev_api import (
     PredevAPIError,
     RateLimitError,
 )
-from predev_api.agent import parse_sse
+from predev_api.agent import (
+    SSE_RECONNECT_MAX_DELAY,
+    _compute_reconnect_delay,
+    parse_sse,
+)
 
 BASE = "https://api.test"
 
@@ -397,3 +401,102 @@ def test_stream_typed_events_and_yield_errors(mock_get):
         "done",
     ]
     assert events[3]["data"]["subAgentId"] == "sub-1"
+
+
+def test_compute_reconnect_delay_exponential_backoff_and_jitter():
+    with patch("predev_api.agent.random.random", return_value=0.0):
+        assert _compute_reconnect_delay(0) == pytest.approx(0.125)
+        assert _compute_reconnect_delay(10) == pytest.approx(
+            SSE_RECONNECT_MAX_DELAY * 0.5
+        )
+    with patch("predev_api.agent.random.random", return_value=1.0):
+        assert _compute_reconnect_delay(0) == pytest.approx(0.25)
+        assert _compute_reconnect_delay(1) == pytest.approx(0.5)
+        assert _compute_reconnect_delay(2) == pytest.approx(1.0)
+        assert _compute_reconnect_delay(3) == pytest.approx(2.0)
+        assert _compute_reconnect_delay(4) == pytest.approx(4.0)
+        assert _compute_reconnect_delay(5) == pytest.approx(SSE_RECONNECT_MAX_DELAY)
+        assert _compute_reconnect_delay(10) == pytest.approx(SSE_RECONNECT_MAX_DELAY)
+
+
+@patch("predev_api.agent.random.random", return_value=1.0)
+@patch("predev_api.agent.time.sleep")
+@patch("predev_api.agent.requests.get")
+def test_stream_backoff_and_no_reset_on_heartbeat_or_cursor_loop(
+    mock_get, mock_sleep, _mock_rand
+):
+    mock_get.side_effect = [
+        response(
+            200,
+            lines=[
+                "event: cursor",
+                'data: {"cursor":"c1"}',
+                "",
+                "event: heartbeat",
+                "data: {}",
+                "",
+            ],
+        ),
+        response(200, lines=["event: heartbeat", "data: {}", ""]),
+        response(200, lines=["event: ping", "data: {}", ""]),
+        response(200, lines=["event: cursor", 'data: {"cursor":"c2"}', ""]),
+    ]
+    events = [e["event"] for e in client().agent.stream("p1", max_reconnects=3)]
+    assert events == ["cursor", "heartbeat", "heartbeat", "ping", "cursor"]
+    assert mock_get.call_count == 4
+    sleep_delays = [call.args[0] for call in mock_sleep.call_args_list]
+    assert sleep_delays == [pytest.approx(0.25), pytest.approx(0.5), pytest.approx(1.0)]
+
+
+@patch("predev_api.agent.random.random", return_value=1.0)
+@patch("predev_api.agent.time.sleep")
+@patch("predev_api.agent.time.monotonic")
+@patch("predev_api.agent.requests.get")
+def test_stream_resets_reconnects_after_meaningful_event_or_stable_connection(
+    mock_get, mock_monotonic, mock_sleep, _mock_rand
+):
+    # Monotonic pairs per connected response:
+    # resp2 (meaningful event, quick disconnect): 10.0 -> 10.1
+    # resp3 (heartbeat only, stable >5s): 20.0 -> 26.0
+    # resp4 (done): 30.0
+    mock_monotonic.side_effect = [10.0, 10.1, 20.0, 26.0, 30.0]
+    mock_get.side_effect = [
+        requests.ConnectionError("transient"),
+        response(
+            200,
+            lines=[
+                "event: message.delta",
+                'data: {"messageId":"m1","delta":"hi"}',
+                "",
+            ],
+        ),
+        response(200, lines=["event: heartbeat", "data: {}", ""]),
+        response(200, lines=["event: done", 'data: {"state":"idle"}', ""]),
+    ]
+    events = [e["event"] for e in client().agent.stream("p1", max_reconnects=1)]
+    assert events == ["message.delta", "heartbeat", "done"]
+    assert mock_get.call_count == 4
+    sleep_delays = [call.args[0] for call in mock_sleep.call_args_list]
+    assert sleep_delays == [
+        pytest.approx(0.25),
+        pytest.approx(0.25),
+        pytest.approx(0.25),
+    ]
+
+
+@patch("predev_api.agent.time.sleep")
+@patch("predev_api.agent.requests.get")
+def test_agent_request_closes_response_before_retrying_429_5xx(mock_get, mock_sleep):
+    r503 = response(503, {"error": "Unavailable"})
+    r503.headers = {"Retry-After": "0"}
+    r429 = response(429, {"error": "Rate limited"})
+    r429.headers = {"Retry-After": "0"}
+    r200 = response(200, {"state": "idle", "creditsUsed": 1})
+    r200.headers = {}
+    mock_get.side_effect = [r503, r429, r200]
+
+    res = client().agent.status("p1")
+    assert res["creditsUsed"] == 1
+    r503.close.assert_called_once()
+    r429.close.assert_called_once()
+    r200.close.assert_not_called()
