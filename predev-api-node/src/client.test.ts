@@ -383,18 +383,357 @@ describe("PredevAPI", () => {
 			).rejects.toThrow(PredevAPIError);
 		});
 
-		it("should handle error responses with message", async () => {
+		it("should handle error responses with message, status, code, and details", async () => {
 			(global.fetch as any).mockResolvedValueOnce({
 				ok: false,
 				status: 500,
-				json: async () => ({ error: "Custom error message" }),
+				json: async () => ({
+					error: "Custom error message",
+					code: "INTERNAL",
+				}),
 			});
 
 			const client = new PredevAPI({ apiKey: "test_key" });
 
+			try {
+				await client.fastSpec({ input: "Build a todo app" });
+				expect.unreachable("should have thrown");
+			} catch (err) {
+				expect(err).toBeInstanceOf(PredevAPIError);
+				const apiErr = err as PredevAPIError;
+				expect(apiErr.message).toContain("Custom error message");
+				expect(apiErr.status).toBe(500);
+				expect(apiErr.statusCode).toBe(500);
+				expect(apiErr.code).toBe("INTERNAL");
+				expect(apiErr.details).toEqual({
+					error: "Custom error message",
+					code: "INTERNAL",
+				});
+			}
+		});
+	});
+
+	describe("transport hardening (custom headers, retries, timeout)", () => {
+		it("sends custom headers on requests and preserves them on multipart uploads", async () => {
+			(global.fetch as any)
+				.mockResolvedValueOnce({
+					ok: true,
+					status: 200,
+					json: async () => ({ success: true, creditsRemaining: 100 }),
+				})
+				.mockResolvedValueOnce({
+					ok: true,
+					status: 200,
+					json: async () => ({ status: "completed", success: true }),
+				});
+
+			const client = new PredevAPI({
+				apiKey: "test_key",
+				headers: { "X-Custom-Trace": "trace-42" },
+			});
+			await client.getCreditsBalance();
+			expect((global.fetch as any).mock.calls[0][1].headers["X-Custom-Trace"]).toBe(
+				"trace-42"
+			);
+
+			await client.fastSpec({
+				input: "Build from pdf",
+				docURLs: ["https://docs.example.com"],
+				file: { data: Buffer.from("%PDF-1.4"), name: "requirements.pdf" },
+			});
+			const [, multipartInit] = (global.fetch as any).mock.calls[1];
+			expect(multipartInit.headers["X-Custom-Trace"]).toBe("trace-42");
+			expect(multipartInit.headers["Content-Type"]).toBeUndefined();
+			const formData = multipartInit.body as FormData;
+			expect(formData.get("docURLs")).toBe('["https://docs.example.com"]');
+			const uploaded = formData.get("file") as File;
+			expect(uploaded.type).toBe("application/pdf");
+		});
+
+		it("retries idempotent GET requests on 429/502/503/504 with exponential backoff", async () => {
+			(global.fetch as any)
+				.mockResolvedValueOnce({
+					ok: false,
+					status: 503,
+					headers: new Headers({ "Retry-After": "0" }),
+					json: async () => ({ error: "Unavailable" }),
+				})
+				.mockResolvedValueOnce({
+					ok: false,
+					status: 429,
+					headers: new Headers({ "Retry-After": "0" }),
+					json: async () => ({ error: "Slow down", code: "RATE_LIMITED" }),
+				})
+				.mockResolvedValueOnce({
+					ok: true,
+					status: 200,
+					json: async () => ({ success: true, creditsRemaining: 500 }),
+				});
+
+			const client = new PredevAPI({ apiKey: "test_key", retries: 2 });
+			const balance = await client.getCreditsBalance();
+			expect(balance.creditsRemaining).toBe(500);
+			expect(global.fetch).toHaveBeenCalledTimes(3);
+		});
+
+		it("does not retry non-idempotent POST requests on 503", async () => {
+			(global.fetch as any).mockResolvedValueOnce({
+				ok: false,
+				status: 503,
+				headers: new Headers({ "Retry-After": "0" }),
+				json: async () => ({ error: "Unavailable" }),
+			});
+
+			const client = new PredevAPI({ apiKey: "test_key", retries: 2 });
 			await expect(
-				client.fastSpec({ input: "Build a todo app" })
-			).rejects.toThrow("Custom error message");
+				client.fastSpec({ input: "Build an app" })
+			).rejects.toMatchObject({ status: 503, statusCode: 503 });
+			expect(global.fetch).toHaveBeenCalledTimes(1);
+		});
+
+		it("retries POST /browser-agent when idempotencyKey is provided", async () => {
+			(global.fetch as any)
+				.mockResolvedValueOnce({
+					ok: false,
+					status: 502,
+					headers: new Headers({ "Retry-After": "0" }),
+					json: async () => ({ error: "Bad gateway" }),
+				})
+				.mockResolvedValueOnce({
+					ok: true,
+					status: 200,
+					json: async () => ({
+						id: "batch-1",
+						total: 1,
+						completed: 1,
+						results: [],
+						totalCreditsUsed: 1,
+						status: "completed",
+					}),
+				});
+
+			const client = new PredevAPI({ apiKey: "test_key", retries: 2 });
+			const res = await client.browserAgent(
+				[{ url: "https://example.com", instruction: "Read title" }],
+				{ idempotencyKey: "idem-1" }
+			);
+			expect(res.id).toBe("batch-1");
+			expect(global.fetch).toHaveBeenCalledTimes(2);
+		});
+
+		it("aborts requests that exceed configured timeout", async () => {
+			(global.fetch as any).mockImplementationOnce(
+				(_url: string, init: RequestInit) =>
+					new Promise((_resolve, reject) => {
+						init.signal?.addEventListener("abort", () => {
+							reject(init.signal?.reason || new Error("Aborted"));
+						});
+					})
+			);
+
+			const client = new PredevAPI({
+				apiKey: "test_key",
+				timeout: 20,
+				retries: 0,
+			});
+			await expect(client.getCreditsBalance()).rejects.toThrow(
+				/Request failed:.*timed out/
+			);
+		});
+	});
+
+	describe("getPlan", () => {
+		it("fetches JSON plan by projectId and by specId", async () => {
+			const mockPlan = {
+				projectId: "proj-1",
+				specId: "spec-1",
+				plan: { features: [] },
+				markdown: "# Plan",
+			};
+			(global.fetch as any)
+				.mockResolvedValueOnce({
+					ok: true,
+					status: 200,
+					json: async () => mockPlan,
+				})
+				.mockResolvedValueOnce({
+					ok: true,
+					status: 200,
+					json: async () => mockPlan,
+				});
+
+			const client = new PredevAPI({
+				apiKey: "test_key",
+				baseUrl: "https://api.test",
+			});
+			const byProject = await client.getPlan("proj-1");
+			expect(byProject).toEqual(mockPlan);
+			expect((global.fetch as any).mock.calls[0][0]).toBe(
+				"https://api.test/get-plan?projectId=proj-1"
+			);
+
+			const bySpec = await client.getPlan({ specId: "spec-1" });
+			expect(bySpec).toEqual(mockPlan);
+			expect((global.fetch as any).mock.calls[1][0]).toBe(
+				"https://api.test/get-plan?specId=spec-1"
+			);
+		});
+
+		it("fetches Markdown plan when format is markdown", async () => {
+			(global.fetch as any).mockResolvedValueOnce({
+				ok: true,
+				status: 200,
+				text: async () => "# Verified Plan\n",
+			});
+
+			const client = new PredevAPI({
+				apiKey: "test_key",
+				baseUrl: "https://api.test",
+			});
+			const md = await client.getPlan("proj-1", { format: "markdown" });
+			expect(md).toBe("# Verified Plan\n");
+			expect((global.fetch as any).mock.calls[0][0]).toBe(
+				"https://api.test/get-plan?projectId=proj-1&format=markdown"
+			);
+		});
+	});
+
+	describe("browserAgent options, capacity, and streamBrowserAgent", () => {
+		it("forwards mode, maxSteps, maxDurationSeconds, and idempotencyKey", async () => {
+			(global.fetch as any).mockResolvedValueOnce({
+				ok: true,
+				status: 200,
+				json: async () => ({
+					id: "b1",
+					total: 2,
+					completed: 0,
+					results: [],
+					totalCreditsUsed: 0,
+					status: "processing",
+				}),
+			});
+
+			const client = new PredevAPI({
+				apiKey: "test_key",
+				baseUrl: "https://api.test",
+			});
+			await client.browserAgent(
+				[
+					{ url: "https://a.com", instruction: "Scrape" },
+					{
+						url: "https://b.com",
+						instruction: "Login",
+						mode: "agent",
+						maxSteps: 25,
+					},
+				],
+				{
+					concurrency: 4,
+					async: true,
+					mode: "extract",
+					maxSteps: 10,
+					maxDurationSeconds: 120,
+					idempotencyKey: "run-key-1",
+				}
+			);
+
+			const [url, init] = (global.fetch as any).mock.calls[0];
+			expect(url).toBe("https://api.test/browser-agent");
+			expect(init.headers["Idempotency-Key"]).toBe("run-key-1");
+			expect(JSON.parse(init.body)).toEqual({
+				tasks: [
+					{
+						url: "https://a.com",
+						instruction: "Scrape",
+						mode: "extract",
+						maxSteps: 10,
+						maxDurationSeconds: 120,
+					},
+					{
+						url: "https://b.com",
+						instruction: "Login",
+						mode: "agent",
+						maxSteps: 25,
+						maxDurationSeconds: 120,
+					},
+				],
+				concurrency: 4,
+				async: true,
+				idempotencyKey: "run-key-1",
+			});
+		});
+
+		it("calls GET /browser-agent-capacity", async () => {
+			const cap = {
+				totalActive: 12,
+				maxSandboxes: 100,
+				perUserCap: 20,
+				pending: 3,
+				running: 10,
+				claimed: 2,
+				failed: 0,
+				utilization: 0.12,
+				oldestQueuedAgeMs: 450,
+			};
+			(global.fetch as any).mockResolvedValueOnce({
+				ok: true,
+				status: 200,
+				json: async () => cap,
+			});
+
+			const client = new PredevAPI({
+				apiKey: "test_key",
+				baseUrl: "https://api.test",
+			});
+			const res = await client.getBrowserAgentCapacity();
+			expect(res).toEqual(cap);
+			expect((global.fetch as any).mock.calls[0][0]).toBe(
+				"https://api.test/browser-agent-capacity"
+			);
+		});
+
+		it("streams GET /browser-agent/:id/stream SSE frames", async () => {
+			const encoder = new TextEncoder();
+			const body = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(
+						encoder.encode(
+							':ok\n\nevent: snapshot\ndata: {"id":"b1","status":"processing","total":1,"completed":0,"results":[],"totalCreditsUsed":0}\n\n'
+						)
+					);
+					controller.enqueue(
+						encoder.encode(
+							'event: task_event\ndata: {"taskIndex":0,"type":"navigation","timestamp":1,"data":{"url":"https://a.com"}}\n\n'
+						)
+					);
+					controller.enqueue(
+						encoder.encode('event: done\ndata: {"status":"completed"}\n\n')
+					);
+					controller.close();
+				},
+			});
+			(global.fetch as any).mockResolvedValueOnce({
+				ok: true,
+				status: 200,
+				body,
+			});
+
+			const client = new PredevAPI({
+				apiKey: "test_key",
+				baseUrl: "https://api.test",
+			});
+			const events = [];
+			for await (const ev of client.streamBrowserAgent("b1")) {
+				events.push(ev);
+			}
+			expect(events.map((e) => e.event)).toEqual([
+				"snapshot",
+				"task_event",
+				"done",
+			]);
+			expect((global.fetch as any).mock.calls[0][0]).toBe(
+				"https://api.test/browser-agent/b1/stream"
+			);
 		});
 	});
 });
