@@ -1,55 +1,151 @@
 """
 ``client.agent`` - build with the pre.dev agent from code.
 
-Create a project from a prompt, talk to the agent, stream what it does, build
-the plan task by task, check progress and stop it. Every method calls the
-Agent API (``/agent/projects/...``) with the client's API key.
+Create a project from a prompt, talk to the agent, stream what it does,
+manage sessions, sprints, todos, questions, schedules, slash commands,
+webhooks, build the plan task by task, check progress and stop it. Every
+method calls the Agent API (``/agent/projects/...``) with the client's API key.
 """
 
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 from urllib.parse import quote
 
 import requests
 
-from .exceptions import (
-    AuthenticationError,
-    PredevAPIError,
-    RateLimitError,
-    exception_for_code,
+from ._http import (
+    DEFAULT_RETRIES,
+    DEFAULT_RETRY_BASE_DELAY,
+    DEFAULT_TIMEOUT,
+    RETRYABLE_STATUS_CODES,
+    compute_backoff_seconds,
+    is_request_idempotent,
+    raise_for_response,
 )
+from .exceptions import PredevAPIError, exception_for_code
 
 if TYPE_CHECKING:
     from .client import PredevAPI
 
 ProjectMode = Literal["build", "plan"]
 ChatMode = Literal["auto", "plan"]
+AgentEffort = Literal["auto", "low", "medium", "high"]
+AgentSprintStatus = Literal[
+    "queued", "running", "paused", "done", "failed", "cancelled"
+]
+AgentCommandName = Literal["compact", "context", "btw", "review", "security-review"]
+
+
+class AgentMessageDeltaData(TypedDict, total=False):
+    messageId: str
+    delta: str
+    subAgentId: str
+
+
+class AgentMessageData(TypedDict, total=False):
+    messageId: str
+    role: str
+    content: str
+    completed: bool
+    replayed: bool
+    subAgentId: str
+
+
+class AgentToolData(TypedDict):
+    messageId: str
+    tool: str
+    toolId: str | None
+    text: str
+    completed: bool
+
+
+class AgentAskQuestionData(TypedDict):
+    messageId: str
+    questionId: str
+    toolId: str | None
+    status: str
+    questions: list[Any]
+    content: str
+    completed: bool
+
+
+class AgentErrorData(TypedDict, total=False):
+    messageId: str
+    error: str
+    code: str
+    actionUrl: str
+    subAgentId: str
+
+
+class AgentSprintPhaseData(TypedDict, total=False):
+    phase: str
+    messageId: str
+    sprintId: str | None
+    title: str | None
+    content: str
+    state: Literal["running", "idle"]
+    runTitle: str | None
+
+
+class AgentBackgroundJobData(TypedDict):
+    messageId: str
+    jobId: str | None
+    state: str
+    tool: str | None
+    toolId: str | None
+    text: str
+    completed: bool
+
+
+class AgentStatusData(TypedDict):
+    state: Literal["running", "idle"]
+    agentStatus: str | None
+    runTitle: str | None
+
+
+class AgentDoneData(TypedDict):
+    state: Literal["idle"]
+
+
+class AgentCursorData(TypedDict):
+    cursor: str
+
+
+class AgentEvent(TypedDict):
+    event: Literal[
+        "message.delta",
+        "message",
+        "tool",
+        "ask_question",
+        "error",
+        "sprint.phase",
+        "background_job",
+        "status",
+        "done",
+        "cursor",
+    ]
+    data: (
+        AgentMessageDeltaData
+        | AgentMessageData
+        | AgentToolData
+        | AgentAskQuestionData
+        | AgentErrorData
+        | AgentSprintPhaseData
+        | AgentBackgroundJobData
+        | AgentStatusData
+        | AgentDoneData
+        | AgentCursorData
+        | dict[str, Any]
+    )
 
 
 def _raise_for_response(response: requests.Response) -> None:
     """Raise the typed exception for a non-2xx response."""
-    if 200 <= response.status_code < 300:
-        return
-    body: Any = None
-    message = f"HTTP {response.status_code}"
-    try:
-        body = response.json()
-        if isinstance(body, dict):
-            message = body.get("error") or body.get("message") or str(body)
-    except ValueError:  # not JSON
-        message = response.text or message
-    if isinstance(body, dict) and body.get("code"):
-        raise exception_for_code(body["code"], message, body.get("actionUrl"))
-    if response.status_code == 401:
-        raise AuthenticationError("Invalid API key")
-    if response.status_code == 429:
-        raise RateLimitError(message)
-    raise PredevAPIError(
-        f"API request failed with status {response.status_code}: {message}"
-    )
+    raise_for_response(response)
 
 
 def parse_sse(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
@@ -82,7 +178,182 @@ def parse_sse(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
         elif line.startswith("id:"):
             frame_id = line[3:].strip()
     if data:
-        yield {"event": event or "message", "data": "\n".join(data)}
+        frame = {"event": event or "message", "data": "\n".join(data)}
+        if frame_id:
+            frame["id"] = frame_id
+        yield frame
+
+
+def _normalize_question_answers(
+    answer: str | dict[str, Any] | list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if isinstance(answer, str):
+        return [{"questionIndex": 0, "selectedOptions": [], "customText": answer}]
+    if isinstance(answer, list):
+        normalized: list[dict[str, Any]] = []
+        for entry in answer:
+            item: dict[str, Any] = {
+                "questionIndex": entry.get(
+                    "questionIndex", entry.get("question_index", 0)
+                ),
+                "selectedOptions": entry.get(
+                    "selectedOptions", entry.get("selected_options", [])
+                ),
+            }
+            custom = entry.get("customText", entry.get("custom_text"))
+            if custom is not None:
+                item["customText"] = custom
+            normalized.append(item)
+        return normalized
+    if isinstance(answer, dict) and isinstance(answer.get("answers"), list):
+        return _normalize_question_answers(answer["answers"])
+    if isinstance(answer, dict):
+        return _normalize_question_answers([answer])
+    raise PredevAPIError("Invalid question answer payload")
+
+
+class _AgentSessionsNamespace:
+    """Sub-namespace ``client.agent.sessions`` delegating to :class:`AgentClient`."""
+
+    def __init__(self, agent: AgentClient):
+        self._agent = agent
+
+    def list(self, project_id: str, include_archived: bool = False) -> dict[str, Any]:
+        return self._agent.list_sessions(project_id, include_archived=include_archived)
+
+    def create(
+        self,
+        project_id: str,
+        name: str,
+        fork_from_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._agent.create_session(
+            project_id, name=name, fork_from_session_id=fork_from_session_id
+        )
+
+    def merge(
+        self,
+        project_id: str,
+        session_id: str,
+        target_session_id: str | None = None,
+        title: str | None = None,
+        body: str | None = None,
+        auto_merge: bool | None = None,
+    ) -> dict[str, Any]:
+        return self._agent.merge_session(
+            project_id,
+            session_id,
+            target_session_id=target_session_id,
+            title=title,
+            body=body,
+            auto_merge=auto_merge,
+        )
+
+    def archive(
+        self,
+        project_id: str,
+        session_id: str,
+        delete_branch: bool = False,
+    ) -> dict[str, Any]:
+        return self._agent.archive_session(
+            project_id, session_id, delete_branch=delete_branch
+        )
+
+
+class _AgentSchedulesNamespace:
+    """Sub-namespace ``client.agent.schedules`` delegating to :class:`AgentClient`."""
+
+    def __init__(self, agent: AgentClient):
+        self._agent = agent
+
+    def list(self, project_id: str) -> dict[str, Any]:
+        return self._agent.list_schedules(project_id)
+
+    def create(
+        self,
+        project_id: str,
+        *,
+        text: str | None = None,
+        when: str | None = None,
+        prompt: str | None = None,
+        timezone: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._agent.create_schedule(
+            project_id,
+            text=text,
+            when=when,
+            prompt=prompt,
+            timezone=timezone,
+            session_id=session_id,
+        )
+
+    def update(
+        self,
+        project_id: str,
+        schedule_id: str,
+        *,
+        paused: bool | None = None,
+        action: Literal["pause", "resume"] | None = None,
+    ) -> dict[str, Any]:
+        return self._agent.update_schedule(
+            project_id, schedule_id, paused=paused, action=action
+        )
+
+    def delete(self, project_id: str, schedule_id: str) -> dict[str, Any]:
+        return self._agent.delete_schedule(project_id, schedule_id)
+
+
+class _AgentWebhooksNamespace:
+    """Sub-namespace ``client.agent.webhooks`` delegating to :class:`AgentClient`."""
+
+    def __init__(self, agent: AgentClient):
+        self._agent = agent
+
+    def list(self, project_id: str) -> dict[str, Any]:
+        return self._agent.list_webhooks(project_id)
+
+    def create(
+        self,
+        project_id: str,
+        url: str,
+        events: list[str],
+        *,
+        enabled: bool | None = None,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        return self._agent.create_webhook(
+            project_id,
+            url=url,
+            events=events,
+            enabled=enabled,
+            description=description,
+        )
+
+    def update(
+        self,
+        project_id: str,
+        webhook_id: str,
+        *,
+        url: str | None = None,
+        events: list[str] | None = None,
+        enabled: bool | None = None,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        return self._agent.update_webhook(
+            project_id,
+            webhook_id,
+            url=url,
+            events=events,
+            enabled=enabled,
+            description=description,
+        )
+
+    def delete(self, project_id: str, webhook_id: str) -> dict[str, Any]:
+        return self._agent.delete_webhook(project_id, webhook_id)
+
+    def test(self, project_id: str, webhook_id: str) -> dict[str, Any]:
+        return self._agent.test_webhook(project_id, webhook_id)
 
 
 class AgentClient:
@@ -98,6 +369,9 @@ class AgentClient:
 
     def __init__(self, client: PredevAPI):
         self._client = client
+        self.sessions = _AgentSessionsNamespace(self)
+        self.schedules = _AgentSchedulesNamespace(self)
+        self.webhooks = _AgentWebhooksNamespace(self)
 
     # -- plumbing ---------------------------------------------------------
 
@@ -107,31 +381,76 @@ class AgentClient:
     def _project(self, project_id: str, rest: str = "") -> str:
         return f"/agent/projects/{quote(project_id, safe='')}{rest}"
 
-    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        try:
-            response = requests.post(
-                self._url(path), headers=self._client.headers, json=payload, timeout=120
-            )
-        except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {e}") from e
-        _raise_for_response(response)
-        return response.json()
+    def _timeout(self) -> float:
+        return getattr(self._client, "timeout", DEFAULT_TIMEOUT)
 
-    def _get(self, path: str, params: dict[str, str] | None = None) -> dict[str, Any]:
-        try:
-            response = requests.get(
-                self._url(path), headers=self._client.headers, params=params, timeout=60
-            )
-        except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {e}") from e
-        _raise_for_response(response)
-        return response.json()
+    def _retries(self) -> int:
+        return getattr(self._client, "retries", DEFAULT_RETRIES)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        idempotent: bool | None = None,
+    ) -> dict[str, Any]:
+        url = self._url(path)
+        headers = self._client.headers
+        allow_retry = is_request_idempotent(method, headers, idempotent)
+        max_retries = max(0, self._retries()) if allow_retry else 0
+        request_fn = getattr(requests, method.lower())
+        kwargs: dict[str, Any] = {"headers": headers, "timeout": self._timeout()}
+        if payload is not None:
+            kwargs["json"] = payload
+        if params is not None:
+            kwargs["params"] = params
+
+        attempt = 0
+        while True:
+            try:
+                response = request_fn(url, **kwargs)
+            except requests.RequestException as e:
+                raise PredevAPIError(f"Request failed: {e}") from e
+
+            if attempt < max_retries and response.status_code in RETRYABLE_STATUS_CODES:
+                delay = compute_backoff_seconds(
+                    attempt, response, DEFAULT_RETRY_BASE_DELAY
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                attempt += 1
+                continue
+
+            _raise_for_response(response)
+            return response.json()
+
+    def _post(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        idempotent: bool | None = None,
+    ) -> dict[str, Any]:
+        return self._request("POST", path, payload=payload, idempotent=idempotent)
+
+    def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self._request("GET", path, params=params, idempotent=True)
+
+    def _patch(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("PATCH", path, payload=payload, idempotent=False)
+
+    def _delete(
+        self, path: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return self._request("DELETE", path, params=params, idempotent=True)
 
     @staticmethod
     def _compact(**fields: Any) -> dict[str, Any]:
         return {k: v for k, v in fields.items() if v is not None}
 
-    # -- methods ----------------------------------------------------------
+    # -- core methods -----------------------------------------------------
 
     def create_project(
         self,
@@ -140,22 +459,13 @@ class AgentClient:
         model: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Create a project from a prompt. The agent starts working right away.
-
-        Args:
-            prompt: What to build, in plain words.
-            mode: ``"build"`` (default) builds right away; ``"plan"`` plans first.
-            model: A model key; omit for the default.
-            idempotency_key: Retrying with the same key returns the same project.
-
-        Returns:
-            ``{"projectId": str, "sessionId": str | None}``
-        """
+        """Create a project from a prompt. The agent starts working right away."""
         return self._post(
             "/agent/projects",
             self._compact(
                 prompt=prompt, mode=mode, model=model, idempotencyKey=idempotency_key
             ),
+            idempotent=bool(idempotency_key),
         )
 
     def send(
@@ -166,17 +476,33 @@ class AgentClient:
         mode: ChatMode | None = None,
         model: str | None = None,
     ) -> dict[str, Any]:
-        """Send the agent a message. Returns once the agent accepted it.
-
-        Follow the reply with :meth:`stream`.
-
-        Returns:
-            ``{"sessionId": str | None, "messageId"?: str}``
-        """
+        """Send the agent a message. Returns once the agent accepted it."""
         return self._post(
             self._project(project_id, "/messages"),
             self._compact(
                 message=message, sessionId=session_id, mode=mode, model=model
+            ),
+        )
+
+    def build(
+        self,
+        project_id: str,
+        *,
+        all: bool = False,
+        task: str | None = None,
+        session_id: str | None = None,
+        max_credits: float | None = None,
+        effort: AgentEffort | None = None,
+    ) -> dict[str, Any]:
+        """Trigger a build run (next task or all remaining tasks) with optional effort."""
+        return self._post(
+            self._project(project_id, "/build"),
+            self._compact(
+                all=all,
+                task=task,
+                sessionId=session_id,
+                maxCredits=max_credits,
+                effort=effort,
             ),
         )
 
@@ -186,47 +512,279 @@ class AgentClient:
         task: str | None = None,
         session_id: str | None = None,
         max_credits: float | None = None,
+        effort: AgentEffort | None = None,
     ) -> dict[str, Any]:
-        """Build the next task in the plan (or ``task``, a custom one).
-
-        Args:
-            max_credits: Stop the run once it has spent this many credits.
-        """
+        """Build the next task in the plan (or ``task``, a custom one)."""
         return self._post(
             self._project(project_id, "/build"),
             self._compact(
-                all=False, task=task, sessionId=session_id, maxCredits=max_credits
+                all=False,
+                task=task,
+                sessionId=session_id,
+                maxCredits=max_credits,
+                effort=effort,
             ),
         )
 
     def build_all(
-        self, project_id: str, max_credits: float | None = None
+        self,
+        project_id: str,
+        max_credits: float | None = None,
+        effort: AgentEffort | None = None,
     ) -> dict[str, Any]:
         """Build every remaining task in the plan."""
         return self._post(
             self._project(project_id, "/build"),
-            self._compact(all=True, maxCredits=max_credits),
+            self._compact(all=True, maxCredits=max_credits, effort=effort),
         )
 
     def status(self, project_id: str, session_id: str | None = None) -> dict[str, Any]:
-        """Plan progress, whether the agent is running, and credits used so far.
-
-        Returns:
-            ``{"state": "running" | "idle", "progress": {...}, "features": [...],
-            "creditsUsed": float, ...}``
-        """
+        """Plan progress, whether the agent is running, and credits used so far."""
         params = {"sessionId": session_id} if session_id else None
         return self._get(self._project(project_id, "/status"), params)
 
     def stop(self, project_id: str, session_id: str | None = None) -> dict[str, Any]:
-        """Stop the running agent (one session, or every run on the project).
-
-        Returns:
-            ``{"stopped": bool, "message": str}``
-        """
+        """Stop the running agent (one session, or every run on the project)."""
         return self._post(
             self._project(project_id, "/stop"), self._compact(sessionId=session_id)
         )
+
+    # -- sessions ---------------------------------------------------------
+
+    def list_sessions(
+        self, project_id: str, include_archived: bool = False
+    ) -> dict[str, Any]:
+        """List active (or all, with ``include_archived=True``) sessions on a project."""
+        params = {"includeArchived": "true"} if include_archived else None
+        return self._get(self._project(project_id, "/sessions"), params)
+
+    def create_session(
+        self,
+        project_id: str,
+        name: str,
+        fork_from_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a new session (or fork from ``fork_from_session_id``)."""
+        return self._post(
+            self._project(project_id, "/sessions"),
+            self._compact(name=name, forkFromSessionId=fork_from_session_id),
+        )
+
+    def merge_session(
+        self,
+        project_id: str,
+        session_id: str,
+        target_session_id: str | None = None,
+        title: str | None = None,
+        body: str | None = None,
+        auto_merge: bool | None = None,
+    ) -> dict[str, Any]:
+        """Merge a forked session back into another session (default: Main)."""
+        return self._post(
+            self._project(project_id, f"/sessions/{quote(session_id, safe='')}/merge"),
+            self._compact(
+                targetSessionId=target_session_id,
+                title=title,
+                body=body,
+                autoMerge=auto_merge,
+            ),
+        )
+
+    def archive_session(
+        self,
+        project_id: str,
+        session_id: str,
+        delete_branch: bool = False,
+    ) -> dict[str, Any]:
+        """Archive a session (optionally deleting its git branch)."""
+        params = {"deleteBranch": "true"} if delete_branch else None
+        return self._delete(
+            self._project(project_id, f"/sessions/{quote(session_id, safe='')}"),
+            params,
+        )
+
+    # -- sprints, todos & questions ---------------------------------------
+
+    def list_sprints(
+        self,
+        project_id: str,
+        session_id: str | None = None,
+        status: str | list[str] | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """List project sprints with optional session, status, and limit filters."""
+        status_str = ",".join(status) if isinstance(status, (list, tuple)) else status
+        params = self._compact(
+            sessionId=session_id,
+            status=status_str,
+            limit=limit,
+        )
+        return self._get(self._project(project_id, "/sprints"), params or None)
+
+    def get_todos(
+        self,
+        project_id: str,
+        session_id: str | None = None,
+        node_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Read the latest workflow todos for a project/session."""
+        params = self._compact(sessionId=session_id, nodeId=node_id)
+        return self._get(self._project(project_id, "/todos"), params or None)
+
+    def answer_question(
+        self,
+        project_id: str,
+        question_id: str,
+        answer: str | dict[str, Any] | list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Answer an ``ask_question`` prompt emitted by the agent."""
+        answers = _normalize_question_answers(answer)
+        return self._post(
+            self._project(
+                project_id, f"/questions/{quote(question_id, safe='')}/answer"
+            ),
+            {"answers": answers},
+        )
+
+    # -- schedules --------------------------------------------------------
+
+    def list_schedules(self, project_id: str) -> dict[str, Any]:
+        """List scheduled runs configured on a project."""
+        return self._get(self._project(project_id, "/schedules"))
+
+    def create_schedule(
+        self,
+        project_id: str,
+        *,
+        text: str | None = None,
+        when: str | None = None,
+        prompt: str | None = None,
+        timezone: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a scheduled run on a project."""
+        return self._post(
+            self._project(project_id, "/schedules"),
+            self._compact(
+                text=text,
+                when=when,
+                prompt=prompt,
+                timezone=timezone,
+                sessionId=session_id,
+            ),
+        )
+
+    def update_schedule(
+        self,
+        project_id: str,
+        schedule_id: str,
+        *,
+        paused: bool | None = None,
+        action: Literal["pause", "resume"] | None = None,
+    ) -> dict[str, Any]:
+        """Pause or resume a scheduled run."""
+        return self._patch(
+            self._project(project_id, f"/schedules/{quote(schedule_id, safe='')}"),
+            self._compact(paused=paused, action=action),
+        )
+
+    def delete_schedule(self, project_id: str, schedule_id: str) -> dict[str, Any]:
+        """Remove a scheduled run."""
+        return self._delete(
+            self._project(project_id, f"/schedules/{quote(schedule_id, safe='')}")
+        )
+
+    # -- commands ---------------------------------------------------------
+
+    def run_command(
+        self,
+        project_id: str,
+        name: str,
+        args: dict[str, Any] | None = None,
+        *,
+        session_id: str | None = None,
+        token: str | None = None,
+        focus: str | None = None,
+        question: str | None = None,
+        thread: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run a safe server-side slash command (compact, context, btw, review, security-review)."""
+        payload: dict[str, Any] = dict(args) if args else {}
+        payload.update(
+            self._compact(
+                sessionId=session_id,
+                token=token,
+                focus=focus,
+                question=question,
+                thread=thread,
+            )
+        )
+        return self._post(
+            self._project(project_id, f"/commands/{quote(name, safe='')}"),
+            payload,
+        )
+
+    # -- webhooks ---------------------------------------------------------
+
+    def list_webhooks(self, project_id: str) -> dict[str, Any]:
+        """List outbound webhooks configured on a project."""
+        return self._get(self._project(project_id, "/webhooks"))
+
+    def create_webhook(
+        self,
+        project_id: str,
+        url: str,
+        events: list[str],
+        *,
+        enabled: bool | None = None,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        """Create an outbound webhook on a project."""
+        return self._post(
+            self._project(project_id, "/webhooks"),
+            self._compact(
+                url=url,
+                events=events,
+                enabled=enabled,
+                description=description,
+            ),
+        )
+
+    def update_webhook(
+        self,
+        project_id: str,
+        webhook_id: str,
+        *,
+        url: str | None = None,
+        events: list[str] | None = None,
+        enabled: bool | None = None,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        """Update an outbound webhook."""
+        return self._patch(
+            self._project(project_id, f"/webhooks/{quote(webhook_id, safe='')}"),
+            self._compact(
+                url=url,
+                events=events,
+                enabled=enabled,
+                description=description,
+            ),
+        )
+
+    def delete_webhook(self, project_id: str, webhook_id: str) -> dict[str, Any]:
+        """Delete an outbound webhook from a project."""
+        return self._delete(
+            self._project(project_id, f"/webhooks/{quote(webhook_id, safe='')}")
+        )
+
+    def test_webhook(self, project_id: str, webhook_id: str) -> dict[str, Any]:
+        """Send a test event delivery to a configured webhook."""
+        return self._post(
+            self._project(project_id, f"/webhooks/{quote(webhook_id, safe='')}/test"),
+            {},
+        )
+
+    # -- streaming --------------------------------------------------------
 
     def stream(
         self,
@@ -235,16 +793,15 @@ class AgentClient:
         cursor: str | None = None,
         until_done: bool = True,
         max_reconnects: int = 5,
-    ) -> Iterator[dict[str, Any]]:
+        yield_errors: bool = False,
+    ) -> Iterator[AgentEvent]:
         """Stream what the agent does.
 
         Yields ``{"event": str, "data": dict}`` for ``message.delta``,
-        ``message``, ``tool``, ``status``, ``done`` and ``cursor`` events.
-        Ends after ``done`` unless ``until_done=False``; reconnects from the
-        last cursor when the connection drops.
-
-        Args:
-            cursor: Resume after this cursor (from a previous ``cursor`` event).
+        ``message``, ``tool``, ``ask_question``, ``error`` (when ``yield_errors=True``),
+        ``sprint.phase``, ``background_job``, ``status``, ``done`` and ``cursor``
+        events. Ends after ``done`` unless ``until_done=False``; reconnects from
+        the last cursor when the connection drops.
         """
         reconnects = 0
         while True:
@@ -256,7 +813,7 @@ class AgentClient:
                     headers=headers,
                     params=params or None,
                     stream=True,
-                    timeout=(10, 60),
+                    timeout=(10, self._timeout()),
                 )
             except requests.RequestException as e:
                 if reconnects < max_reconnects:
@@ -271,17 +828,22 @@ class AgentClient:
                     except ValueError:
                         continue
                     if frame["event"] == "error":
+                        if yield_errors:
+                            reconnects = 0
+                            yield {"event": "error", "data": data}  # type: ignore[misc]
+                            continue
                         raise exception_for_code(
                             data.get("code"),
                             data.get("error")
                             or data.get("message")
                             or "Agent stream error",
                             data.get("actionUrl"),
+                            details=data,
                         )
                     if frame["event"] == "cursor" and data.get("cursor"):
                         cursor = data["cursor"]
                     reconnects = 0
-                    yield {"event": frame["event"], "data": data}
+                    yield {"event": frame["event"], "data": data}  # type: ignore[misc]
                     if frame["event"] == "done" and until_done:
                         return
             except requests.RequestException as e:

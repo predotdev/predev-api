@@ -13,18 +13,74 @@ import type {
 	File,
 	SpecGenOptions,
 	CreditsBalanceResponse,
+	GetPlanOptions,
+	PlanResponse,
 	BrowserAgentTask,
+	BrowserAgentOptions,
 	BrowserAgentResponse,
 	BrowserAgentSSEMessage,
+	BrowserAgentRunSSEMessage,
 	BrowserAgentStatus,
+	BrowserAgentCapacity,
 } from "./types.js";
+import { PredevAPIError, exceptionForCode } from "./exceptions.js";
+import { AgentClient, parseSSE } from "./agent.js";
 import {
-	PredevAPIError,
-	AuthenticationError,
-	RateLimitError,
-	exceptionForCode,
-} from "./exceptions.js";
-import { AgentClient } from "./agent.js";
+	DEFAULT_RETRIES,
+	DEFAULT_TIMEOUT_MS,
+	errorFromResponse,
+	fetchWithRetry,
+} from "./http.js";
+
+const MIME_BY_EXTENSION: Record<string, string> = {
+	".pdf": "application/pdf",
+	".doc": "application/msword",
+	".docx":
+		"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	".txt": "text/plain",
+	".md": "text/plain",
+	".png": "image/png",
+	".jpg": "image/jpeg",
+	".jpeg": "image/jpeg",
+};
+
+function inferMimeType(filename: string): string {
+	const dot = filename.lastIndexOf(".");
+	if (dot >= 0) {
+		const ext = filename.slice(dot).toLowerCase();
+		if (MIME_BY_EXTENSION[ext]) {
+			return MIME_BY_EXTENSION[ext];
+		}
+	}
+	return "application/octet-stream";
+}
+
+function applyTaskDefaults(
+	tasks: BrowserAgentTask[],
+	options?: Pick<BrowserAgentOptions, "mode" | "maxSteps" | "maxDurationSeconds">
+): BrowserAgentTask[] {
+	if (
+		!options ||
+		(options.mode === undefined &&
+			options.maxSteps === undefined &&
+			options.maxDurationSeconds === undefined)
+	) {
+		return tasks;
+	}
+	return tasks.map((task) => ({
+		...task,
+		...(task.mode === undefined && options.mode !== undefined
+			? { mode: options.mode }
+			: {}),
+		...(task.maxSteps === undefined && options.maxSteps !== undefined
+			? { maxSteps: options.maxSteps }
+			: {}),
+		...(task.maxDurationSeconds === undefined &&
+		options.maxDurationSeconds !== undefined
+			? { maxDurationSeconds: options.maxDurationSeconds }
+			: {}),
+	}));
+}
 
 /**
  * Client for interacting with the Pre.dev Architect API.
@@ -42,22 +98,9 @@ import { AgentClient } from "./agent.js";
  * ```typescript
  * import { PredevAPI } from 'predev-api';
  *
- * // Web/Browser usage
  * const client = new PredevAPI({ apiKey: 'your_api_key' });
- * const fileInput = document.querySelector('input[type="file"]');
  * const result = await client.fastSpec({
  *   input: 'Build a task management app',
- *   file: fileInput.files[0]  // Pass File directly
- * });
- *
- * // Node.js usage
- * import fs from 'fs';
- * const result = await client.fastSpec({
- *   input: 'Build based on these requirements',
- *   file: {
- *     data: fs.readFileSync('requirements.pdf'),
- *     name: 'requirements.pdf'
- *   }
  * });
  * ```
  */
@@ -65,10 +108,13 @@ export class PredevAPI {
 	private apiKey: string;
 	private baseUrl: string;
 	private headers: Record<string, string>;
+	private timeout: number;
+	private retries: number;
 
 	/**
 	 * Build with the pre.dev agent: create a project, send messages, stream
-	 * events, build the plan, check status, stop.
+	 * events, manage sessions, sprints, todos, schedules, commands & webhooks,
+	 * build the plan, check status, stop.
 	 */
 	readonly agent: AgentClient;
 
@@ -78,42 +124,55 @@ export class PredevAPI {
 	 * @param config - Configuration options
 	 * @param config.apiKey - Your API key from pre.dev settings
 	 * @param config.baseUrl - Base URL for the API (default: https://api.pre.dev)
+	 * @param config.timeout - Request timeout in milliseconds (default: 60000)
+	 * @param config.retries - Automatic retries on 429/502/503/504 for idempotent requests (default: 2)
+	 * @param config.headers - Additional custom headers sent with every request
 	 */
 	constructor(config: PredevAPIConfig) {
 		this.apiKey = config.apiKey;
 		this.baseUrl = config.baseUrl?.replace(/\/$/, "") || "https://api.pre.dev";
+		this.timeout = config.timeout ?? DEFAULT_TIMEOUT_MS;
+		this.retries = config.retries ?? DEFAULT_RETRIES;
 
-		// Set up headers with Authorization Bearer token
+		// Set up headers with Authorization Bearer token + optional custom headers
 		this.headers = {
 			Authorization: `Bearer ${this.apiKey}`,
 			"Content-Type": "application/json",
+			...(config.headers || {}),
 		};
-		this.agent = new AgentClient({ baseUrl: this.baseUrl, headers: this.headers });
+		this.agent = new AgentClient({
+			baseUrl: this.baseUrl,
+			headers: this.headers,
+			timeout: this.timeout,
+			retries: this.retries,
+		});
+	}
+
+	private multipartHeaders(): Record<string, string> {
+		const out: Record<string, string> = {};
+		for (const [key, value] of Object.entries(this.headers)) {
+			if (key.toLowerCase() !== "content-type") {
+				out[key] = value;
+			}
+		}
+		return out;
+	}
+
+	private async fetchJSON<T>(
+		url: string,
+		init: RequestInit,
+		options?: { idempotent?: boolean }
+	): Promise<T> {
+		const response = await fetchWithRetry(url, init, {
+			timeoutMs: this.timeout,
+			retries: this.retries,
+			idempotent: options?.idempotent,
+		});
+		return this.handleResponse<T>(response);
 	}
 
 	/**
 	 * Generate a fast specification for your project.
-	 *
-	 * Perfect for MVPs and prototypes with balanced depth and speed.
-	 *
-	 * @param options - Options for generating the spec
-	 * @param options.input - Description of the project or feature to generate specs for
-	 * @param options.currentContext - Existing project/codebase context. When omitted, generates full new project spec. When provided, generates feature addition spec.
-	 * @param options.docURLs - Array of documentation URLs to reference (e.g., API docs, design systems)
-	 * @param options.file - Optional file to upload (Blob in browsers, or {data: Buffer, name: string} in Node.js)
-	 * @returns Promise resolving to the API response
-	 *
-	 * @throws {AuthenticationError} If authentication fails
-	 * @throws {RateLimitError} If rate limit is exceeded
-	 * @throws {PredevAPIError} For other API errors
-	 *
-	 * @example
-	 * ```typescript
-	 * const result = await client.fastSpec({
-	 *   input: 'Build a task management app with team collaboration',
-	 *   file: blob // Browser: File or Blob; Node.js: {data: Buffer, name: string}
-	 * });
-	 * ```
 	 */
 	async fastSpec(options: SpecGenOptions): Promise<SpecResponse> {
 		return this.makeRequest(
@@ -127,28 +186,6 @@ export class PredevAPI {
 
 	/**
 	 * Generate a deep specification for your project.
-	 *
-	 * Ultra-detailed specifications for complex systems with enterprise-grade depth
-	 * and comprehensive analysis.
-	 *
-	 * @param options - Options for generating the spec
-	 * @param options.input - Description of the project or feature to generate specs for
-	 * @param options.currentContext - Existing project/codebase context. When omitted, generates full new project spec. When provided, generates feature addition spec.
-	 * @param options.docURLs - Array of documentation URLs to reference (e.g., API docs, design systems)
-	 * @param options.file - Optional file to upload (Blob in browsers, or {data: Buffer, name: string} in Node.js)
-	 * @returns Promise resolving to the API response
-	 *
-	 * @throws {AuthenticationError} If authentication fails
-	 * @throws {RateLimitError} If rate limit is exceeded
-	 * @throws {PredevAPIError} For other API errors
-	 *
-	 * @example
-	 * ```typescript
-	 * const result = await client.deepSpec({
-	 *   input: 'Build an enterprise resource planning system',
-	 *   file: blob // Browser: File or Blob; Node.js: {data: Buffer, name: string}
-	 * });
-	 * ```
 	 */
 	async deepSpec(options: SpecGenOptions): Promise<SpecResponse> {
 		return this.makeRequest(
@@ -162,28 +199,6 @@ export class PredevAPI {
 
 	/**
 	 * Generate a fast specification asynchronously for your project.
-	 *
-	 * Perfect for MVPs and prototypes with balanced depth and speed.
-	 * Returns immediately with a request ID for polling the status.
-	 *
-	 * @param options - Options for generating the spec
-	 * @param options.input - Description of the project or feature to generate specs for
-	 * @param options.currentContext - Existing project/codebase context. When omitted, generates full new project spec. When provided, generates feature addition spec.
-	 * @param options.docURLs - Array of documentation URLs to reference (e.g., API docs, design systems)
-	 * @returns Promise resolving to an AsyncResponse with specId for polling
-	 *
-	 * @throws {AuthenticationError} If authentication fails
-	 * @throws {RateLimitError} If rate limit is exceeded
-	 * @throws {PredevAPIError} For other API errors
-	 *
-	 * @example
-	 * ```typescript
-	 * const result = await client.fastSpecAsync({
-	 *   input: 'Build a task management app with team collaboration'
-	 * });
-	 * // Poll for status using result.specId
-	 * const status = await client.getSpecStatus(result.specId);
-	 * ```
 	 */
 	async fastSpecAsync(options: SpecGenOptions): Promise<AsyncResponse> {
 		return this.makeRequestAsync(
@@ -197,28 +212,6 @@ export class PredevAPI {
 
 	/**
 	 * Generate a deep specification asynchronously for your project.
-	 *
-	 * Ultra-detailed specifications for complex systems with enterprise-grade depth
-	 * and comprehensive analysis. Returns immediately with a request ID for polling the status.
-	 *
-	 * @param options - Options for generating the spec
-	 * @param options.input - Description of the project or feature to generate specs for
-	 * @param options.currentContext - Existing project/codebase context. When omitted, generates full new project spec. When provided, generates feature addition spec.
-	 * @param options.docURLs - Array of documentation URLs to reference (e.g., API docs, design systems)
-	 * @returns Promise resolving to an AsyncResponse with specId for polling
-	 *
-	 * @throws {AuthenticationError} If authentication fails
-	 * @throws {RateLimitError} If rate limit is exceeded
-	 * @throws {PredevAPIError} For other API errors
-	 *
-	 * @example
-	 * ```typescript
-	 * const result = await client.deepSpecAsync({
-	 *   input: 'Build an enterprise resource planning system'
-	 * });
-	 * // Poll for status using result.specId
-	 * const status = await client.getSpecStatus(result.specId);
-	 * ```
 	 */
 	async deepSpecAsync(options: SpecGenOptions): Promise<AsyncResponse> {
 		return this.makeRequestAsync(
@@ -232,65 +225,73 @@ export class PredevAPI {
 
 	/**
 	 * Get the status of an async specification generation request.
-	 *
-	 * @param specId - The ID of the specification request
-	 * @returns Promise resolving to the API response with status information
-	 *
-	 * @throws {AuthenticationError} If authentication fails
-	 * @throws {PredevAPIError} For other API errors
-	 *
-	 * @example
-	 * ```typescript
-	 * const status = await client.getSpecStatus('spec_123');
-	 * console.log(status);
-	 * ```
 	 */
 	async getSpecStatus(specId: string): Promise<SpecResponse> {
-		const url = `${this.baseUrl}/spec-status/${specId}`;
+		const url = `${this.baseUrl}/spec-status/${encodeURIComponent(specId)}`;
+		return this.fetchJSON<SpecResponse>(url, {
+			method: "GET",
+			headers: this.headers,
+		});
+	}
 
-		try {
-			const response = await fetch(url, {
+	/**
+	 * Fetch the verified plan of a project (`GET /get-plan`).
+	 *
+	 * Pass a `projectId` string directly, or an options object with either
+	 * `projectId` or `specId` and optional `format: "json" | "markdown"`.
+	 */
+	getPlan(
+		projectId: string,
+		options?: { format?: "json" }
+	): Promise<PlanResponse>;
+	getPlan(
+		projectId: string,
+		options: { format: "markdown" }
+	): Promise<string>;
+	getPlan(
+		options: GetPlanOptions & { format: "markdown" }
+	): Promise<string>;
+	getPlan(options: GetPlanOptions): Promise<PlanResponse>;
+	async getPlan(
+		projectIdOrOptions: string | GetPlanOptions,
+		options?: { format?: "json" | "markdown" }
+	): Promise<PlanResponse | string> {
+		const opts: GetPlanOptions =
+			typeof projectIdOrOptions === "string"
+				? { projectId: projectIdOrOptions, format: options?.format }
+				: projectIdOrOptions;
+
+		const queryParams = new URLSearchParams();
+		if (opts.projectId) queryParams.set("projectId", opts.projectId);
+		if (opts.specId) queryParams.set("specId", opts.specId);
+		if (opts.format) queryParams.set("format", opts.format);
+
+		const qs = queryParams.toString();
+		const url = `${this.baseUrl}/get-plan${qs ? `?${qs}` : ""}`;
+
+		const response = await fetchWithRetry(
+			url,
+			{
 				method: "GET",
 				headers: this.headers,
-			});
-
-			return this.handleResponse(response) as Promise<SpecResponse>;
-		} catch (error) {
-			if (error instanceof PredevAPIError) {
-				throw error;
+			},
+			{
+				timeoutMs: this.timeout,
+				retries: this.retries,
 			}
-			throw new PredevAPIError(
-				`Request failed: ${
-					error instanceof Error ? error.message : String(error)
-				}`
-			);
+		);
+
+		if (!response.ok) {
+			throw await errorFromResponse(response);
 		}
+		if (opts.format === "markdown") {
+			return response.text();
+		}
+		return (await response.json()) as PlanResponse;
 	}
 
 	/**
 	 * List all specs with optional filtering and pagination.
-	 *
-	 * @param params - Query parameters for filtering and pagination
-	 * @param params.limit - Results per page (1-100, default: 20)
-	 * @param params.skip - Offset for pagination (default: 0)
-	 * @param params.endpoint - Filter by endpoint: "fast_spec" or "deep_spec"
-	 * @param params.status - Filter by status: "pending", "processing", "completed", or "failed"
-	 * @returns Promise resolving to list of specs with metadata
-	 *
-	 * @throws {AuthenticationError} If authentication fails
-	 * @throws {PredevAPIError} For other API errors
-	 *
-	 * @example
-	 * ```typescript
-	 * // Get first 20 specs
-	 * const result = await client.listSpecs();
-	 *
-	 * // Get completed specs only
-	 * const completed = await client.listSpecs({ status: 'completed' });
-	 *
-	 * // Paginate: get specs 20-40
-	 * const page2 = await client.listSpecs({ skip: 20, limit: 20 });
-	 * ```
 	 */
 	async listSpecs(params?: ListSpecsParams): Promise<ListSpecsResponse> {
 		const queryParams = new URLSearchParams();
@@ -313,50 +314,14 @@ export class PredevAPI {
 			queryString ? `?${queryString}` : ""
 		}`;
 
-		try {
-			const response = await fetch(url, {
-				method: "GET",
-				headers: this.headers,
-			});
-
-			return this.handleResponse(response) as Promise<ListSpecsResponse>;
-		} catch (error) {
-			if (error instanceof PredevAPIError) {
-				throw error;
-			}
-			throw new PredevAPIError(
-				`Request failed: ${
-					error instanceof Error ? error.message : String(error)
-				}`
-			);
-		}
+		return this.fetchJSON<ListSpecsResponse>(url, {
+			method: "GET",
+			headers: this.headers,
+		});
 	}
 
 	/**
 	 * Search for specs using regex patterns.
-	 *
-	 * @param params - Query parameters for searching
-	 * @param params.query - REQUIRED - Regex pattern (case-insensitive)
-	 * @param params.limit - Results per page (1-100, default: 20)
-	 * @param params.skip - Offset for pagination (default: 0)
-	 * @param params.endpoint - Filter by endpoint: "fast_spec" or "deep_spec"
-	 * @param params.status - Filter by status: "pending", "processing", "completed", or "failed"
-	 * @returns Promise resolving to matching specs with metadata
-	 *
-	 * @throws {AuthenticationError} If authentication fails
-	 * @throws {PredevAPIError} For other API errors
-	 *
-	 * @example
-	 * ```typescript
-	 * // Search for "payment" specs
-	 * const result = await client.findSpecs({ query: 'payment' });
-	 *
-	 * // Search for specs starting with "Build"
-	 * const builds = await client.findSpecs({ query: '^Build' });
-	 *
-	 * // Search: only completed specs mentioning "auth"
-	 * const auth = await client.findSpecs({ query: 'auth', status: 'completed' });
-	 * ```
 	 */
 	async findSpecs(params: FindSpecsParams): Promise<ListSpecsResponse> {
 		const queryParams = new URLSearchParams();
@@ -378,132 +343,74 @@ export class PredevAPI {
 
 		const url = `${this.baseUrl}/find-specs?${queryParams.toString()}`;
 
-		try {
-			const response = await fetch(url, {
-				method: "GET",
-				headers: this.headers,
-			});
-
-			return this.handleResponse(response) as Promise<ListSpecsResponse>;
-		} catch (error) {
-			if (error instanceof PredevAPIError) {
-				throw error;
-			}
-			throw new PredevAPIError(
-				`Request failed: ${
-					error instanceof Error ? error.message : String(error)
-				}`
-			);
-		}
+		return this.fetchJSON<ListSpecsResponse>(url, {
+			method: "GET",
+			headers: this.headers,
+		});
 	}
 
 	/**
 	 * Get the current credits balance for the API key.
-	 *
-	 * @returns Promise resolving to the API response with credits balance
-	 *
-	 * @throws {AuthenticationError} If authentication fails
-	 * @throws {PredevAPIError} For other API errors
-	 *
-	 * @example
-	 * ```typescript
-	 * const balance = await client.getCreditsBalance();
-	 * console.log(balance);
-	 * ```
 	 */
 	async getCreditsBalance(): Promise<CreditsBalanceResponse> {
 		const url = `${this.baseUrl}/credits-balance`;
-
-		try {
-			const response = await fetch(url, {
-				method: "GET",
-				headers: this.headers,
-			});
-
-			return this.handleResponse(response) as Promise<CreditsBalanceResponse>;
-		} catch (error) {
-			if (error instanceof PredevAPIError) {
-				throw error;
-			}
-			throw new PredevAPIError(
-				`Request failed: ${
-					error instanceof Error ? error.message : String(error)
-				}`
-			);
-		}
+		return this.fetchJSON<CreditsBalanceResponse>(url, {
+			method: "GET",
+			headers: this.headers,
+		});
 	}
 
 	/**
 	 * Run browser-agent automation tasks — scrape data, fill forms, navigate pages.
 	 *
 	 * Always pass an array of tasks (even for a single task). Each task has a URL
-	 * and optional instruction, input data, and output schema.
-	 *
-	 * @param tasks - Array of tasks to run
-	 * @param options - Options for execution
-	 * @param options.concurrency - Number of parallel browsers (default 5, max 20)
-	 * @returns Promise resolving to batch result with per-task results
-	 *
-	 * @example
-	 * ```typescript
-	 * // Single scrape
-	 * const result = await client.browserAgent([
-	 *   { url: 'https://example.com', output: { type: 'object', properties: { heading: { type: 'string' } } } }
-	 * ]);
-	 *
-	 * // Batch with concurrency
-	 * const result = await client.browserAgent([
-	 *   { url: 'https://a.com', instruction: 'Extract pricing', output: { ... } },
-	 *   { url: 'https://b.com', instruction: 'Fill contact form', input: { name: 'Alice' } },
-	 * ], { concurrency: 10 });
-	 *
-	 * // Stream mode — pass stream: true to get real-time SSE events
-	 * for await (const msg of client.browserAgent([...], { stream: true })) {
-	 *   if (msg.event === 'task_event') console.log(`[${msg.data.type}]`, msg.data.data);
-	 *   if (msg.event === 'done') console.log('Done:', msg.data.totalCreditsUsed, 'credits');
-	 * }
-	 * ```
+	 * and optional instruction, input data, output schema, `mode`, `maxSteps`,
+	 * and `maxDurationSeconds`.
 	 */
 	browserAgent(
 		tasks: BrowserAgentTask[],
-		options: { concurrency?: number; stream: true; async?: boolean }
+		options: BrowserAgentOptions & { stream: true }
 	): AsyncGenerator<BrowserAgentSSEMessage>;
 	browserAgent(
 		tasks: BrowserAgentTask[],
-		options?: { concurrency?: number; stream?: false; async?: boolean }
+		options?: BrowserAgentOptions & { stream?: false }
 	): Promise<BrowserAgentResponse>;
 	browserAgent(
 		tasks: BrowserAgentTask[],
-		options?: { concurrency?: number; stream?: boolean; async?: boolean }
+		options?: BrowserAgentOptions
 	): Promise<BrowserAgentResponse> | AsyncGenerator<BrowserAgentSSEMessage> {
 		if (options?.stream) {
 			return this._browserAgentStream(tasks, options);
 		}
 
 		const url = `${this.baseUrl}/browser-agent`;
+		const normalizedTasks = applyTaskDefaults(tasks, options);
+		const payload: Record<string, unknown> = {
+			tasks: normalizedTasks,
+		};
+		if (options?.concurrency !== undefined) {
+			payload.concurrency = options.concurrency;
+		}
+		if (options?.async !== undefined) {
+			payload.async = options.async;
+		}
+		if (options?.idempotencyKey) {
+			payload.idempotencyKey = options.idempotencyKey;
+		}
 
-		return (async () => {
-			try {
-				const response = await fetch(url, {
-					method: "POST",
-					headers: this.headers,
-					body: JSON.stringify({
-						tasks,
-						concurrency: options?.concurrency,
-						async: options?.async,
-					}),
-				});
+		const headers: Record<string, string> = options?.idempotencyKey
+			? { ...this.headers, "Idempotency-Key": options.idempotencyKey }
+			: this.headers;
 
-				return this.handleResponse(response) as unknown as Promise<BrowserAgentResponse>;
-			} catch (error) {
-				if (error instanceof PredevAPIError) {
-					throw error;
-				}
-				throw new PredevAPIError(
-					`Request failed: ${error instanceof Error ? error.message : String(error)}`
-				);
-			}
-		})();
+		return this.fetchJSON<BrowserAgentResponse>(
+			url,
+			{
+				method: "POST",
+				headers,
+				body: JSON.stringify(payload),
+			},
+			{ idempotent: Boolean(options?.idempotencyKey) }
+		);
 	}
 
 	/**
@@ -517,19 +424,11 @@ export class PredevAPI {
 		options?: { includeEvents?: boolean }
 	): Promise<BrowserAgentResponse> {
 		const qs = options?.includeEvents ? "?includeEvents=true" : "";
-		const url = `${this.baseUrl}/browser-agent/${id}${qs}`;
-		try {
-			const response = await fetch(url, {
-				method: "GET",
-				headers: this.headers,
-			});
-			return this.handleResponse(response) as unknown as Promise<BrowserAgentResponse>;
-		} catch (error) {
-			if (error instanceof PredevAPIError) throw error;
-			throw new PredevAPIError(
-				`Request failed: ${error instanceof Error ? error.message : String(error)}`
-			);
-		}
+		const url = `${this.baseUrl}/browser-agent/${encodeURIComponent(id)}${qs}`;
+		return this.fetchJSON<BrowserAgentResponse>(url, {
+			method: "GET",
+			headers: this.headers,
+		});
 	}
 
 	/**
@@ -540,26 +439,24 @@ export class PredevAPI {
 	async listBrowserAgents(params?: {
 		limit?: number;
 		skip?: number;
-		status?: 'processing' | 'completed';
-	}): Promise<{ batches: BrowserAgentResponse[]; total: number; hasMore: boolean }> {
+		status?: "processing" | "completed";
+	}): Promise<{
+		batches: BrowserAgentResponse[];
+		total: number;
+		hasMore: boolean;
+	}> {
 		const qs = new URLSearchParams();
-		if (params?.limit != null) qs.set('limit', String(params.limit));
-		if (params?.skip != null) qs.set('skip', String(params.skip));
-		if (params?.status) qs.set('status', params.status);
-		const url = `${this.baseUrl}/list-browser-agents${qs.toString() ? `?${qs}` : ''}`;
-		try {
-			const response = await fetch(url, { method: 'GET', headers: this.headers });
-			return this.handleResponse(response) as unknown as Promise<{
-				batches: BrowserAgentResponse[];
-				total: number;
-				hasMore: boolean;
-			}>;
-		} catch (error) {
-			if (error instanceof PredevAPIError) throw error;
-			throw new PredevAPIError(
-				`Request failed: ${error instanceof Error ? error.message : String(error)}`
-			);
-		}
+		if (params?.limit != null) qs.set("limit", String(params.limit));
+		if (params?.skip != null) qs.set("skip", String(params.skip));
+		if (params?.status) qs.set("status", params.status);
+		const url = `${this.baseUrl}/list-browser-agents${
+			qs.toString() ? `?${qs}` : ""
+		}`;
+		return this.fetchJSON<{
+			batches: BrowserAgentResponse[];
+			total: number;
+			hasMore: boolean;
+		}>(url, { method: "GET", headers: this.headers });
 	}
 
 	/**
@@ -568,99 +465,136 @@ export class PredevAPI {
 	 */
 	async browserAgentStatus(): Promise<BrowserAgentStatus> {
 		const url = `${this.baseUrl}/browser-agent-status`;
+		return this.fetchJSON<BrowserAgentStatus>(url, {
+			method: "GET",
+			headers: this.headers,
+		});
+	}
+
+	/**
+	 * Global browser-agent sandbox pool & queue capacity snapshot
+	 * (`GET /browser-agent-capacity`).
+	 */
+	async getBrowserAgentCapacity(): Promise<BrowserAgentCapacity> {
+		const url = `${this.baseUrl}/browser-agent-capacity`;
+		return this.fetchJSON<BrowserAgentCapacity>(url, {
+			method: "GET",
+			headers: this.headers,
+		});
+	}
+
+	/**
+	 * Attach to an existing browser-agent batch via SSE
+	 * (`GET /browser-agent/:id/stream`).
+	 *
+	 * Emits an initial `snapshot`, live `batch_meta`, `task_event`, and
+	 * `task_result` frames, and a terminal `done` frame.
+	 */
+	async *streamBrowserAgent(
+		id: string,
+		options?: { signal?: AbortSignal }
+	): AsyncGenerator<BrowserAgentRunSSEMessage> {
+		const url = `${this.baseUrl}/browser-agent/${encodeURIComponent(id)}/stream`;
+		let response: Response;
 		try {
-			const response = await fetch(url, { method: 'GET', headers: this.headers });
-			return this.handleResponse(response) as unknown as Promise<BrowserAgentStatus>;
+			response = await fetch(url, {
+				method: "GET",
+				headers: { ...this.headers, Accept: "text/event-stream" },
+				signal: options?.signal,
+			});
 		} catch (error) {
-			if (error instanceof PredevAPIError) throw error;
+			if (options?.signal?.aborted) return;
 			throw new PredevAPIError(
-				`Request failed: ${error instanceof Error ? error.message : String(error)}`
+				`Request failed: ${
+					error instanceof Error ? error.message : String(error)
+				}`
 			);
+		}
+
+		if (!response.ok) {
+			throw await errorFromResponse(response);
+		}
+		if (!response.body) {
+			throw new PredevAPIError("No response body");
+		}
+
+		for await (const frame of parseSSE(response.body)) {
+			let data: any;
+			try {
+				data = JSON.parse(frame.data);
+			} catch {
+				continue;
+			}
+			if (frame.event === "error" && data && typeof data === "object") {
+				const body = data as ErrorResponse;
+				const msg = body.error || body.message || "Browser agent error";
+				throw exceptionForCode(body.code, msg, body.actionUrl, {
+					code: body.code,
+					details: body,
+				});
+			}
+			yield { event: frame.event, data } as BrowserAgentRunSSEMessage;
+			if (frame.event === "done") return;
 		}
 	}
 
-	/** @private SSE streaming implementation */
+	/** @private SSE streaming implementation for `browserAgent(..., { stream: true })` */
 	private async *_browserAgentStream(
 		tasks: BrowserAgentTask[],
-		options?: { concurrency?: number }
+		options?: BrowserAgentOptions
 	): AsyncGenerator<BrowserAgentSSEMessage> {
 		const url = `${this.baseUrl}/browser-agent`;
+		const normalizedTasks = applyTaskDefaults(tasks, options);
+		const payload: Record<string, unknown> = {
+			tasks: normalizedTasks,
+			stream: true,
+		};
+		if (options?.concurrency !== undefined) {
+			payload.concurrency = options.concurrency;
+		}
+		if (options?.idempotencyKey) {
+			payload.idempotencyKey = options.idempotencyKey;
+		}
+		const headers: Record<string, string> = options?.idempotencyKey
+			? { ...this.headers, "Idempotency-Key": options.idempotencyKey }
+			: this.headers;
 
-		const response = await fetch(url, {
-			method: "POST",
-			headers: this.headers,
-			body: JSON.stringify({
-				tasks,
-				concurrency: options?.concurrency,
-				stream: true,
-			}),
-		});
-
-		if (!response.ok) {
-			// Mirror handleResponse: parse the structured `{ error, code, actionUrl? }`
-			// body so a 402 SSE rejection becomes the right typed exception instead
-			// of a generic PredevAPIError with a status string.
-			let errorBody: ErrorResponse | undefined;
-			let errorMessage = `HTTP ${response.status}`;
-			try {
-				errorBody = (await response.json()) as ErrorResponse;
-				errorMessage =
-					errorBody.error || errorBody.message || JSON.stringify(errorBody);
-			} catch {
-				try {
-					const text = await response.text();
-					if (text) errorMessage = text;
-				} catch {
-					/* keep `HTTP <status>` fallback */
-				}
-			}
-			if (errorBody?.code) {
-				throw exceptionForCode(errorBody.code, errorMessage, errorBody.actionUrl);
-			}
-			if (response.status === 401) throw new AuthenticationError("Invalid API key");
-			if (response.status === 429) throw new RateLimitError(errorMessage);
+		let response: Response;
+		try {
+			response = await fetch(url, {
+				method: "POST",
+				headers,
+				body: JSON.stringify(payload),
+			});
+		} catch (error) {
 			throw new PredevAPIError(
-				`API request failed with status ${response.status}: ${errorMessage}`,
+				`Request failed: ${
+					error instanceof Error ? error.message : String(error)
+				}`
 			);
 		}
 
-		const reader = response.body?.getReader();
-		if (!reader) throw new PredevAPIError("No response body");
+		if (!response.ok) {
+			throw await errorFromResponse(response);
+		}
+		if (!response.body) throw new PredevAPIError("No response body");
 
-		const decoder = new TextDecoder();
-		let buffer = "";
-
-		try {
-			while (true) {
-				const { done, value } = await reader.read();
-				if (done) break;
-
-				buffer += decoder.decode(value, { stream: true });
-				const lines = buffer.split("\n");
-				buffer = lines.pop() || "";
-
-				let currentEvent = "";
-				for (const line of lines) {
-					if (line.startsWith("event: ")) {
-						currentEvent = line.slice(7).trim();
-					} else if (line.startsWith("data: ") && currentEvent) {
-						const data = JSON.parse(line.slice(6));
-						// Mid-stream `error` events carry the same `{ error, code, actionUrl? }`
-						// shape as a non-2xx body — surface them as typed exceptions so
-						// `for await (const ev of stream)` callers get a clean catch site.
-						if (currentEvent === "error" && data && typeof data === "object") {
-							const body = data as ErrorResponse;
-							const msg =
-								body.error || body.message || "Browser agent error";
-							throw exceptionForCode(body.code, msg, body.actionUrl);
-						}
-						yield { event: currentEvent, data } as BrowserAgentSSEMessage;
-						currentEvent = "";
-					}
-				}
+		for await (const frame of parseSSE(response.body)) {
+			let data: any;
+			try {
+				data = JSON.parse(frame.data);
+			} catch {
+				continue;
 			}
-		} finally {
-			reader.releaseLock();
+			if (frame.event === "error" && data && typeof data === "object") {
+				const body = data as ErrorResponse;
+				const msg = body.error || body.message || "Browser agent error";
+				throw exceptionForCode(body.code, msg, body.actionUrl, {
+					code: body.code,
+					details: body,
+				});
+			}
+			yield { event: frame.event, data } as BrowserAgentSSEMessage;
 		}
 	}
 
@@ -699,24 +633,11 @@ export class PredevAPI {
 			payload.docURLs = docURLs;
 		}
 
-		try {
-			const response = await fetch(url, {
-				method: "POST",
-				headers: this.headers,
-				body: JSON.stringify(payload),
-			});
-
-			return this.handleResponse(response) as unknown as SpecResponse;
-		} catch (error) {
-			if (error instanceof PredevAPIError) {
-				throw error;
-			}
-			throw new PredevAPIError(
-				`Request failed: ${
-					error instanceof Error ? error.message : String(error)
-				}`
-			);
-		}
+		return this.fetchJSON<SpecResponse>(url, {
+			method: "POST",
+			headers: this.headers,
+			body: JSON.stringify(payload),
+		});
 	}
 
 	/**
@@ -755,24 +676,11 @@ export class PredevAPI {
 			payload.docURLs = docURLs;
 		}
 
-		try {
-			const response = await fetch(url, {
-				method: "POST",
-				headers: this.headers,
-				body: JSON.stringify(payload),
-			});
-
-			return this.handleResponse(response) as unknown as AsyncResponse;
-		} catch (error) {
-			if (error instanceof PredevAPIError) {
-				throw error;
-			}
-			throw new PredevAPIError(
-				`Request failed: ${
-					error instanceof Error ? error.message : String(error)
-				}`
-			);
-		}
+		return this.fetchJSON<AsyncResponse>(url, {
+			method: "POST",
+			headers: this.headers,
+			body: JSON.stringify(payload),
+		});
 	}
 
 	private async makeRequestWithFile(
@@ -796,28 +704,11 @@ export class PredevAPI {
 		const fileToUpload = await this.normalizeFile(file);
 		formData.append("file", fileToUpload, this.getFileName(file));
 
-		const headers: Record<string, string> = {
-			Authorization: this.headers.Authorization,
-		};
-
-		try {
-			const response = await fetch(url, {
-				method: "POST",
-				headers,
-				body: formData,
-			});
-
-			return this.handleResponse(response) as unknown as SpecResponse;
-		} catch (error) {
-			if (error instanceof PredevAPIError) {
-				throw error;
-			}
-			throw new PredevAPIError(
-				`Request failed: ${
-					error instanceof Error ? error.message : String(error)
-				}`
-			);
-		}
+		return this.fetchJSON<SpecResponse>(url, {
+			method: "POST",
+			headers: this.multipartHeaders(),
+			body: formData,
+		});
 	}
 
 	private async makeRequestWithFileAsync(
@@ -842,101 +733,41 @@ export class PredevAPI {
 		const fileToUpload = await this.normalizeFile(file);
 		formData.append("file", fileToUpload, this.getFileName(file));
 
-		const headers: Record<string, string> = {
-			Authorization: this.headers.Authorization,
-		};
-
-		try {
-			const response = await fetch(url, {
-				method: "POST",
-				headers,
-				body: formData,
-			});
-
-			return this.handleResponse(response) as unknown as AsyncResponse;
-		} catch (error) {
-			if (error instanceof PredevAPIError) {
-				throw error;
-			}
-			throw new PredevAPIError(
-				`Request failed: ${
-					error instanceof Error ? error.message : String(error)
-				}`
-			);
-		}
+		return this.fetchJSON<AsyncResponse>(url, {
+			method: "POST",
+			headers: this.multipartHeaders(),
+			body: formData,
+		});
 	}
 
 	private async normalizeFile(file: File): Promise<Blob> {
 		if (file instanceof Blob) {
 			return file;
 		}
-		return new Blob([file.data], { type: "application/octet-stream" });
+		return new Blob([file.data], { type: inferMimeType(file.name) });
 	}
 
 	private getFileName(file: File): string {
-		if (file instanceof Blob && file.type) {
-			const ext = file.type === "application/pdf" ? ".pdf" : ".txt";
-			return `upload${ext}`;
+		if (file instanceof Blob) {
+			const named = (file as any).name;
+			if (typeof named === "string" && named) return named;
+			if (file.type) {
+				const ext = file.type === "application/pdf" ? ".pdf" : ".txt";
+				return `upload${ext}`;
+			}
+			return "upload.txt";
 		}
-		return (file as any).name || "upload.txt";
+		return file.name || "upload.txt";
 	}
 
 	/**
 	 * Handle API response and raise appropriate exceptions
 	 * @private
 	 */
-	private async handleResponse(
-		response: Response
-	): Promise<
-		SpecResponse | AsyncResponse | ListSpecsResponse | CreditsBalanceResponse
-	> {
+	private async handleResponse<T>(response: Response): Promise<T> {
 		if (response.ok) {
-			return (await response.json()) as
-				| SpecResponse
-				| AsyncResponse
-				| ListSpecsResponse
-				| CreditsBalanceResponse;
+			return (await response.json()) as T;
 		}
-
-		// Try to parse the structured error body the backend serializes for
-		// gating errors: `{ error, code, actionUrl? }`. We do this BEFORE
-		// short-circuiting on status code so a 402 with `code: SUBSCRIPTION_REQUIRED`
-		// becomes the right typed exception (instead of a generic PredevAPIError).
-		let errorBody: ErrorResponse | undefined;
-		let errorMessage = "Unknown error";
-		try {
-			errorBody = (await response.json()) as ErrorResponse;
-			errorMessage =
-				errorBody.error ||
-				errorBody.message ||
-				JSON.stringify(errorBody);
-		} catch {
-			try {
-				const textError = await response.text();
-				if (textError) errorMessage = textError;
-				else errorMessage = `HTTP ${response.status}`;
-			} catch {
-				errorMessage = `HTTP ${response.status}`;
-			}
-		}
-
-		// Structured `code` wins — covers SUBSCRIPTION_REQUIRED / INSUFFICIENT_CREDITS /
-		// QUEUE_FULL / BATCH_TOO_LARGE / RATE_LIMITED with the right typed exception
-		// and an `actionUrl` the consumer can open.
-		if (errorBody?.code) {
-			throw exceptionForCode(errorBody.code, errorMessage, errorBody.actionUrl);
-		}
-
-		if (response.status === 401) {
-			throw new AuthenticationError("Invalid API key");
-		}
-
-		if (response.status === 429) {
-			throw new RateLimitError(errorMessage);
-		}
-
-		throw new PredevAPIError(
-			`API request failed with status ${response.status}: ${errorMessage}`
-		);
+		throw await errorFromResponse(response);
 	}
 }

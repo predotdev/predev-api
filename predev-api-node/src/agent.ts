@@ -2,51 +2,71 @@
  * `client.agent` — build with the pre.dev agent from code.
  *
  * Create a project from a prompt, talk to the agent, stream what it does,
- * build the plan task by task, check progress and stop it. Every method calls
- * the Agent API (`/agent/projects/...`) with the client's API key.
+ * manage sessions, sprints, todos, questions, schedules, slash commands,
+ * webhooks, build the plan task by task, check progress and stop it. Every
+ * method calls the Agent API (`/agent/projects/...`) with the client's API key.
  */
 
 import type {
+	AgentAnswerQuestionInput,
+	AgentAnswerQuestionResult,
+	AgentArchiveSessionOptions,
+	AgentArchiveSessionResult,
 	AgentBuildAccepted,
 	AgentBuildAllOptions,
 	AgentBuildNextOptions,
+	AgentBuildOptions,
+	AgentCommandName,
+	AgentCommandResult,
 	AgentCreateProjectOptions,
+	AgentCreateScheduleOptions,
+	AgentCreateSessionOptions,
+	AgentCreateWebhookOptions,
+	AgentDeleteScheduleResult,
+	AgentDeleteWebhookResult,
 	AgentEvent,
+	AgentGetTodosOptions,
+	AgentListSessionsOptions,
+	AgentListSprintsOptions,
+	AgentMergeSessionOptions,
+	AgentMergeSessionResult,
 	AgentMessageAccepted,
 	AgentProject,
+	AgentQuestionAnswer,
+	AgentRunCommandOptions,
+	AgentScheduleListResponse,
+	AgentScheduleResponse,
 	AgentSendOptions,
+	AgentSessionCreateResponse,
+	AgentSessionListResponse,
+	AgentSprintListResponse,
 	AgentStatus,
 	AgentStopResult,
 	AgentStreamOptions,
-	ErrorResponse,
+	AgentTestWebhookResult,
+	AgentTodosResponse,
+	AgentUpdateScheduleOptions,
+	AgentUpdateWebhookOptions,
+	AgentWebhookListResponse,
+	AgentWebhookResponse,
 } from "./types.js";
+import { PredevAPIError, exceptionForCode } from "./exceptions.js";
 import {
-	AuthenticationError,
-	PredevAPIError,
-	RateLimitError,
-	exceptionForCode,
-} from "./exceptions.js";
+	DEFAULT_RETRIES,
+	DEFAULT_TIMEOUT_MS,
+	errorFromResponse,
+	fetchWithRetry,
+} from "./http.js";
+
+export { errorFromResponse };
 
 /** What the namespace needs from the client. */
 export interface AgentTransport {
 	baseUrl: string;
 	headers: Record<string, string>;
-}
-
-/** Turn a non-2xx response into the right typed exception. */
-export async function errorFromResponse(response: Response): Promise<PredevAPIError> {
-	let body: ErrorResponse | undefined;
-	let message = `HTTP ${response.status}`;
-	try {
-		body = (await response.json()) as ErrorResponse;
-		message = body.error || body.message || JSON.stringify(body);
-	} catch {
-		/* keep `HTTP <status>` */
-	}
-	if (body?.code) return exceptionForCode(body.code, message, body.actionUrl);
-	if (response.status === 401) return new AuthenticationError("Invalid API key");
-	if (response.status === 429) return new RateLimitError(message);
-	return new PredevAPIError(`API request failed with status ${response.status}: ${message}`);
+	timeout?: number;
+	retries?: number;
+	retryBaseDelayMs?: number;
 }
 
 /** One parsed Server-Sent Event. */
@@ -57,7 +77,9 @@ export interface SSEFrame {
 }
 
 /** Parse an SSE byte stream into frames (comments and `retry:` are skipped). */
-export async function* parseSSE(body: ReadableStream<Uint8Array>): AsyncGenerator<SSEFrame> {
+export async function* parseSSE(
+	body: ReadableStream<Uint8Array>
+): AsyncGenerator<SSEFrame> {
 	const reader = body.getReader();
 	const decoder = new TextDecoder();
 	let buffer = "";
@@ -74,7 +96,13 @@ export async function* parseSSE(body: ReadableStream<Uint8Array>): AsyncGenerato
 				const line = buffer.slice(0, nl).replace(/\r$/, "");
 				buffer = buffer.slice(nl + 1);
 				if (line === "") {
-					if (data.length) yield { event: event || "message", data: data.join("\n"), ...(id ? { id } : {}) };
+					if (data.length) {
+						yield {
+							event: event || "message",
+							data: data.join("\n"),
+							...(id ? { id } : {}),
+						};
+					}
 					event = "";
 					data = [];
 					id = undefined;
@@ -89,25 +117,170 @@ export async function* parseSSE(body: ReadableStream<Uint8Array>): AsyncGenerato
 				}
 			}
 		}
+		if (buffer.length > 0) {
+			const line = buffer.replace(/\r$/, "");
+			if (line.startsWith("event:")) {
+				event = line.slice(6).trim();
+			} else if (line.startsWith("data:")) {
+				data.push(line.slice(5).replace(/^ /, ""));
+			} else if (line.startsWith("id:")) {
+				id = line.slice(3).trim();
+			}
+		}
+		if (data.length) {
+			yield {
+				event: event || "message",
+				data: data.join("\n"),
+				...(id ? { id } : {}),
+			};
+		}
 	} finally {
 		reader.releaseLock();
 	}
 }
 
-export class AgentClient {
-	constructor(private readonly transport: AgentTransport) {}
+function normalizeQuestionAnswers(
+	input: AgentAnswerQuestionInput
+): AgentQuestionAnswer[] {
+	if (typeof input === "string") {
+		return [{ questionIndex: 0, selectedOptions: [], customText: input }];
+	}
+	if (Array.isArray(input)) {
+		return input.map((a) => ({
+			questionIndex: a.questionIndex,
+			selectedOptions: a.selectedOptions ?? [],
+			...(a.customText !== undefined ? { customText: a.customText } : {}),
+		}));
+	}
+	if ("answers" in input && Array.isArray(input.answers)) {
+		return normalizeQuestionAnswers(input.answers);
+	}
+	const single = input as AgentQuestionAnswer;
+	return [
+		{
+			questionIndex: single.questionIndex,
+			selectedOptions: single.selectedOptions ?? [],
+			...(single.customText !== undefined
+				? { customText: single.customText }
+				: {}),
+		},
+	];
+}
 
-	private async request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
-		let response: Response;
-		try {
-			response = await fetch(`${this.transport.baseUrl}${path}`, {
+export class AgentClient {
+	/** Ergonomic sub-namespace for session operations (`client.agent.sessions.*`). */
+	readonly sessions: {
+		list: (
+			projectId: string,
+			options?: AgentListSessionsOptions
+		) => Promise<AgentSessionListResponse>;
+		create: (
+			projectId: string,
+			options: AgentCreateSessionOptions
+		) => Promise<AgentSessionCreateResponse>;
+		merge: (
+			projectId: string,
+			sessionId: string,
+			options?: AgentMergeSessionOptions
+		) => Promise<AgentMergeSessionResult>;
+		archive: (
+			projectId: string,
+			sessionId: string,
+			options?: AgentArchiveSessionOptions
+		) => Promise<AgentArchiveSessionResult>;
+	};
+
+	/** Ergonomic sub-namespace for schedule operations (`client.agent.schedules.*`). */
+	readonly schedules: {
+		list: (projectId: string) => Promise<AgentScheduleListResponse>;
+		create: (
+			projectId: string,
+			options: AgentCreateScheduleOptions
+		) => Promise<AgentScheduleResponse>;
+		update: (
+			projectId: string,
+			scheduleId: string,
+			options: AgentUpdateScheduleOptions
+		) => Promise<AgentScheduleResponse>;
+		delete: (
+			projectId: string,
+			scheduleId: string
+		) => Promise<AgentDeleteScheduleResult>;
+	};
+
+	/** Ergonomic sub-namespace for webhook operations (`client.agent.webhooks.*`). */
+	readonly webhooks: {
+		list: (projectId: string) => Promise<AgentWebhookListResponse>;
+		create: (
+			projectId: string,
+			options: AgentCreateWebhookOptions
+		) => Promise<AgentWebhookResponse>;
+		update: (
+			projectId: string,
+			webhookId: string,
+			options: AgentUpdateWebhookOptions
+		) => Promise<AgentWebhookResponse>;
+		delete: (
+			projectId: string,
+			webhookId: string
+		) => Promise<AgentDeleteWebhookResult>;
+		test: (
+			projectId: string,
+			webhookId: string
+		) => Promise<AgentTestWebhookResult>;
+	};
+
+	constructor(private readonly transport: AgentTransport) {
+		this.sessions = {
+			list: (projectId, options) => this.listSessions(projectId, options),
+			create: (projectId, options) => this.createSession(projectId, options),
+			merge: (projectId, sessionId, options) =>
+				this.mergeSession(projectId, sessionId, options),
+			archive: (projectId, sessionId, options) =>
+				this.archiveSession(projectId, sessionId, options),
+		};
+		this.schedules = {
+			list: (projectId) => this.listSchedules(projectId),
+			create: (projectId, options) => this.createSchedule(projectId, options),
+			update: (projectId, scheduleId, options) =>
+				this.updateSchedule(projectId, scheduleId, options),
+			delete: (projectId, scheduleId) =>
+				this.deleteSchedule(projectId, scheduleId),
+		};
+		this.webhooks = {
+			list: (projectId) => this.listWebhooks(projectId),
+			create: (projectId, options) => this.createWebhook(projectId, options),
+			update: (projectId, webhookId, options) =>
+				this.updateWebhook(projectId, webhookId, options),
+			delete: (projectId, webhookId) =>
+				this.deleteWebhook(projectId, webhookId),
+			test: (projectId, webhookId) => this.testWebhook(projectId, webhookId),
+		};
+	}
+
+	private async request<T>(
+		method: "GET" | "POST" | "PATCH" | "DELETE",
+		path: string,
+		body?: unknown,
+		options?: { idempotent?: boolean; extraHeaders?: Record<string, string> }
+	): Promise<T> {
+		const headers = options?.extraHeaders
+			? { ...this.transport.headers, ...options.extraHeaders }
+			: this.transport.headers;
+		const response = await fetchWithRetry(
+			`${this.transport.baseUrl}${path}`,
+			{
 				method,
-				headers: this.transport.headers,
+				headers,
 				...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-			});
-		} catch (error) {
-			throw new PredevAPIError(`Request failed: ${error instanceof Error ? error.message : String(error)}`);
-		}
+			},
+			{
+				timeoutMs: this.transport.timeout ?? DEFAULT_TIMEOUT_MS,
+				retries: this.transport.retries ?? DEFAULT_RETRIES,
+				retryBaseDelayMs: this.transport.retryBaseDelayMs,
+				idempotent: options?.idempotent,
+			}
+		);
 		if (!response.ok) throw await errorFromResponse(response);
 		return (await response.json()) as T;
 	}
@@ -124,44 +297,366 @@ export class AgentClient {
 	 * const { projectId } = await client.agent.createProject({ prompt: "A habit tracker with streaks" });
 	 * ```
 	 */
-	async createProject(options: AgentCreateProjectOptions): Promise<AgentProject> {
-		return this.request<AgentProject>("POST", "/agent/projects", options);
+	async createProject(
+		options: AgentCreateProjectOptions
+	): Promise<AgentProject> {
+		return this.request<AgentProject>("POST", "/agent/projects", options, {
+			idempotent: Boolean(options.idempotencyKey),
+		});
 	}
 
 	/**
 	 * Send the agent a message. Returns once the agent has accepted it (202);
 	 * follow the reply with {@link stream}.
 	 */
-	async send(projectId: string, options: AgentSendOptions): Promise<AgentMessageAccepted> {
-		return this.request<AgentMessageAccepted>("POST", this.projectPath(projectId, "/messages"), options);
+	async send(
+		projectId: string,
+		options: AgentSendOptions
+	): Promise<AgentMessageAccepted> {
+		return this.request<AgentMessageAccepted>(
+			"POST",
+			this.projectPath(projectId, "/messages"),
+			options
+		);
+	}
+
+	/**
+	 * Trigger a build run (`all: false` builds the next task; `all: true` builds every remaining task).
+	 * Supports `effort` (`"auto" | "low" | "medium" | "high"`) and `maxCredits`.
+	 */
+	async build(
+		projectId: string,
+		options: AgentBuildOptions = {}
+	): Promise<AgentBuildAccepted> {
+		return this.request<AgentBuildAccepted>(
+			"POST",
+			this.projectPath(projectId, "/build"),
+			options
+		);
 	}
 
 	/** Build the next task in the plan (or `task`, a custom one). */
-	async buildNext(projectId: string, options: AgentBuildNextOptions = {}): Promise<AgentBuildAccepted> {
-		return this.request<AgentBuildAccepted>("POST", this.projectPath(projectId, "/build"), { ...options, all: false });
+	async buildNext(
+		projectId: string,
+		options: AgentBuildNextOptions = {}
+	): Promise<AgentBuildAccepted> {
+		return this.request<AgentBuildAccepted>(
+			"POST",
+			this.projectPath(projectId, "/build"),
+			{ ...options, all: false }
+		);
 	}
 
 	/** Build every remaining task in the plan. */
-	async buildAll(projectId: string, options: AgentBuildAllOptions = {}): Promise<AgentBuildAccepted> {
-		return this.request<AgentBuildAccepted>("POST", this.projectPath(projectId, "/build"), { ...options, all: true });
+	async buildAll(
+		projectId: string,
+		options: AgentBuildAllOptions = {}
+	): Promise<AgentBuildAccepted> {
+		return this.request<AgentBuildAccepted>(
+			"POST",
+			this.projectPath(projectId, "/build"),
+			{ ...options, all: true }
+		);
 	}
 
 	/** Plan progress, whether the agent is running, and credits used so far. */
-	async status(projectId: string, options: { sessionId?: string } = {}): Promise<AgentStatus> {
-		const query = options.sessionId ? `?sessionId=${encodeURIComponent(options.sessionId)}` : "";
-		return this.request<AgentStatus>("GET", this.projectPath(projectId, `/status${query}`));
+	async status(
+		projectId: string,
+		options: { sessionId?: string } = {}
+	): Promise<AgentStatus> {
+		const query = options.sessionId
+			? `?sessionId=${encodeURIComponent(options.sessionId)}`
+			: "";
+		return this.request<AgentStatus>(
+			"GET",
+			this.projectPath(projectId, `/status${query}`)
+		);
 	}
 
 	/** Stop the running agent (one session, or every run on the project). */
-	async stop(projectId: string, options: { sessionId?: string } = {}): Promise<AgentStopResult> {
-		return this.request<AgentStopResult>("POST", this.projectPath(projectId, "/stop"), options);
+	async stop(
+		projectId: string,
+		options: { sessionId?: string } = {}
+	): Promise<AgentStopResult> {
+		return this.request<AgentStopResult>(
+			"POST",
+			this.projectPath(projectId, "/stop"),
+			options
+		);
+	}
+
+	// ── Sessions ──────────────────────────────────────────
+
+	/** List active (or all, with `includeArchived: true`) sessions on a project. */
+	async listSessions(
+		projectId: string,
+		options: AgentListSessionsOptions = {}
+	): Promise<AgentSessionListResponse> {
+		const query = options.includeArchived ? "?includeArchived=true" : "";
+		return this.request<AgentSessionListResponse>(
+			"GET",
+			this.projectPath(projectId, `/sessions${query}`)
+		);
+	}
+
+	/** Create a new session (or fork from `forkFromSessionId`). */
+	async createSession(
+		projectId: string,
+		options: AgentCreateSessionOptions
+	): Promise<AgentSessionCreateResponse> {
+		return this.request<AgentSessionCreateResponse>(
+			"POST",
+			this.projectPath(projectId, "/sessions"),
+			options
+		);
+	}
+
+	/** Merge a forked session back into another session (default: Main). */
+	async mergeSession(
+		projectId: string,
+		sessionId: string,
+		options: AgentMergeSessionOptions = {}
+	): Promise<AgentMergeSessionResult> {
+		return this.request<AgentMergeSessionResult>(
+			"POST",
+			this.projectPath(
+				projectId,
+				`/sessions/${encodeURIComponent(sessionId)}/merge`
+			),
+			options
+		);
+	}
+
+	/** Archive a session (optionally deleting its git branch with `deleteBranch: true`). */
+	async archiveSession(
+		projectId: string,
+		sessionId: string,
+		options: AgentArchiveSessionOptions = {}
+	): Promise<AgentArchiveSessionResult> {
+		const query = options.deleteBranch ? "?deleteBranch=true" : "";
+		return this.request<AgentArchiveSessionResult>(
+			"DELETE",
+			this.projectPath(
+				projectId,
+				`/sessions/${encodeURIComponent(sessionId)}${query}`
+			)
+		);
+	}
+
+	// ── Sprints, Todos & Questions ────────────────────────
+
+	/** List project sprints with optional `sessionId`, `status`, and `limit` filters. */
+	async listSprints(
+		projectId: string,
+		options: AgentListSprintsOptions = {}
+	): Promise<AgentSprintListResponse> {
+		const params = new URLSearchParams();
+		if (options.sessionId) params.set("sessionId", options.sessionId);
+		if (options.status) {
+			params.set(
+				"status",
+				Array.isArray(options.status)
+					? options.status.join(",")
+					: options.status
+			);
+		}
+		if (options.limit !== undefined) {
+			params.set("limit", String(options.limit));
+		}
+		const qs = params.toString();
+		return this.request<AgentSprintListResponse>(
+			"GET",
+			this.projectPath(projectId, `/sprints${qs ? `?${qs}` : ""}`)
+		);
+	}
+
+	/**
+	 * Read the latest workflow todos for a project (optionally scoped to a
+	 * `sessionId` or `nodeId`).
+	 */
+	async getTodos(
+		projectId: string,
+		sessionIdOrOptions?: string | AgentGetTodosOptions
+	): Promise<AgentTodosResponse> {
+		const opts: AgentGetTodosOptions =
+			typeof sessionIdOrOptions === "string"
+				? { sessionId: sessionIdOrOptions }
+				: sessionIdOrOptions ?? {};
+		const params = new URLSearchParams();
+		if (opts.sessionId) params.set("sessionId", opts.sessionId);
+		if (opts.nodeId) params.set("nodeId", opts.nodeId);
+		const qs = params.toString();
+		return this.request<AgentTodosResponse>(
+			"GET",
+			this.projectPath(projectId, `/todos${qs ? `?${qs}` : ""}`)
+		);
+	}
+
+	/**
+	 * Answer an `ask_question` prompt emitted by the agent.
+	 *
+	 * Accepts a plain string answer (submitted as `customText` for question 0),
+	 * a single `AgentQuestionAnswer`, an array of `AgentQuestionAnswer`, or
+	 * `{ answers: AgentQuestionAnswer[] }`.
+	 */
+	async answerQuestion(
+		projectId: string,
+		questionId: string,
+		answer: AgentAnswerQuestionInput
+	): Promise<AgentAnswerQuestionResult> {
+		const answers = normalizeQuestionAnswers(answer);
+		return this.request<AgentAnswerQuestionResult>(
+			"POST",
+			this.projectPath(
+				projectId,
+				`/questions/${encodeURIComponent(questionId)}/answer`
+			),
+			{ answers }
+		);
+	}
+
+	// ── Schedules ─────────────────────────────────────────
+
+	/** List scheduled runs configured on a project. */
+	async listSchedules(projectId: string): Promise<AgentScheduleListResponse> {
+		return this.request<AgentScheduleListResponse>(
+			"GET",
+			this.projectPath(projectId, "/schedules")
+		);
+	}
+
+	/** Create a scheduled run on a project. */
+	async createSchedule(
+		projectId: string,
+		options: AgentCreateScheduleOptions
+	): Promise<AgentScheduleResponse> {
+		return this.request<AgentScheduleResponse>(
+			"POST",
+			this.projectPath(projectId, "/schedules"),
+			options
+		);
+	}
+
+	/** Pause or resume a scheduled run. */
+	async updateSchedule(
+		projectId: string,
+		scheduleId: string,
+		options: AgentUpdateScheduleOptions
+	): Promise<AgentScheduleResponse> {
+		return this.request<AgentScheduleResponse>(
+			"PATCH",
+			this.projectPath(
+				projectId,
+				`/schedules/${encodeURIComponent(scheduleId)}`
+			),
+			options
+		);
+	}
+
+	/** Remove a scheduled run. */
+	async deleteSchedule(
+		projectId: string,
+		scheduleId: string
+	): Promise<AgentDeleteScheduleResult> {
+		return this.request<AgentDeleteScheduleResult>(
+			"DELETE",
+			this.projectPath(
+				projectId,
+				`/schedules/${encodeURIComponent(scheduleId)}`
+			)
+		);
+	}
+
+	// ── Commands ──────────────────────────────────────────
+
+	/**
+	 * Run a safe server-side slash command (`compact`, `context`, `btw`,
+	 * `review`, `security-review`).
+	 */
+	async runCommand(
+		projectId: string,
+		name: AgentCommandName | (string & {}),
+		args: AgentRunCommandOptions = {}
+	): Promise<AgentCommandResult> {
+		return this.request<AgentCommandResult>(
+			"POST",
+			this.projectPath(projectId, `/commands/${encodeURIComponent(name)}`),
+			args
+		);
+	}
+
+	// ── Webhooks ──────────────────────────────────────────
+
+	/** List outbound webhooks configured on a project. */
+	async listWebhooks(projectId: string): Promise<AgentWebhookListResponse> {
+		return this.request<AgentWebhookListResponse>(
+			"GET",
+			this.projectPath(projectId, "/webhooks")
+		);
+	}
+
+	/** Create an outbound webhook on a project. */
+	async createWebhook(
+		projectId: string,
+		options: AgentCreateWebhookOptions
+	): Promise<AgentWebhookResponse> {
+		return this.request<AgentWebhookResponse>(
+			"POST",
+			this.projectPath(projectId, "/webhooks"),
+			options
+		);
+	}
+
+	/** Update an outbound webhook (URL, events, enabled state, or secret rotation). */
+	async updateWebhook(
+		projectId: string,
+		webhookId: string,
+		options: AgentUpdateWebhookOptions
+	): Promise<AgentWebhookResponse> {
+		return this.request<AgentWebhookResponse>(
+			"PATCH",
+			this.projectPath(
+				projectId,
+				`/webhooks/${encodeURIComponent(webhookId)}`
+			),
+			options
+		);
+	}
+
+	/** Delete an outbound webhook from a project. */
+	async deleteWebhook(
+		projectId: string,
+		webhookId: string
+	): Promise<AgentDeleteWebhookResult> {
+		return this.request<AgentDeleteWebhookResult>(
+			"DELETE",
+			this.projectPath(
+				projectId,
+				`/webhooks/${encodeURIComponent(webhookId)}`
+			)
+		);
+	}
+
+	/** Send a test event delivery to a configured webhook. */
+	async testWebhook(
+		projectId: string,
+		webhookId: string
+	): Promise<AgentTestWebhookResult> {
+		return this.request<AgentTestWebhookResult>(
+			"POST",
+			this.projectPath(
+				projectId,
+				`/webhooks/${encodeURIComponent(webhookId)}/test`
+			),
+			{}
+		);
 	}
 
 	/**
 	 * Stream what the agent does: `message.delta`, `message`, `tool`,
-	 * `status`, `done` and `cursor` events. Ends after `done` unless
-	 * `untilDone: false`; reconnects from the last cursor when the connection
-	 * drops.
+	 * `ask_question`, `error`, `sprint.phase`, `background_job`, `status`,
+	 * `done` and `cursor` events. Ends after `done` unless `untilDone: false`;
+	 * reconnects from the last cursor when the connection drops.
 	 *
 	 * @example
 	 * ```typescript
@@ -170,9 +665,13 @@ export class AgentClient {
 	 * }
 	 * ```
 	 */
-	async *stream(projectId: string, options: AgentStreamOptions = {}): AsyncGenerator<AgentEvent> {
+	async *stream(
+		projectId: string,
+		options: AgentStreamOptions = {}
+	): AsyncGenerator<AgentEvent> {
 		const untilDone = options.untilDone ?? true;
 		const maxReconnects = options.maxReconnects ?? 5;
+		const yieldErrors = options.yieldErrors ?? false;
 		let cursor = options.cursor;
 		let reconnects = 0;
 		while (true) {
@@ -182,15 +681,25 @@ export class AgentClient {
 			const qs = params.toString();
 			let response: Response;
 			try {
-				response = await fetch(`${this.transport.baseUrl}${this.projectPath(projectId, `/events${qs ? `?${qs}` : ""}`)}`, {
-					method: "GET",
-					headers: { ...this.transport.headers, Accept: "text/event-stream" },
-					signal: options.signal,
-				});
+				response = await fetch(
+					`${this.transport.baseUrl}${this.projectPath(
+						projectId,
+						`/events${qs ? `?${qs}` : ""}`
+					)}`,
+					{
+						method: "GET",
+						headers: { ...this.transport.headers, Accept: "text/event-stream" },
+						signal: options.signal,
+					}
+				);
 			} catch (error) {
 				if (options.signal?.aborted) return;
 				if (reconnects++ < maxReconnects) continue;
-				throw new PredevAPIError(`Request failed: ${error instanceof Error ? error.message : String(error)}`);
+				throw new PredevAPIError(
+					`Request failed: ${
+						error instanceof Error ? error.message : String(error)
+					}`
+				);
 			}
 			if (!response.ok) throw await errorFromResponse(response);
 			if (!response.body) throw new PredevAPIError("No response body");
@@ -204,7 +713,17 @@ export class AgentClient {
 						continue;
 					}
 					if (frame.event === "error") {
-						throw exceptionForCode(data?.code, data?.error || data?.message || "Agent stream error", data?.actionUrl);
+						if (yieldErrors) {
+							reconnects = 0;
+							yield { event: "error", data } as AgentEvent;
+							continue;
+						}
+						throw exceptionForCode(
+							data?.code,
+							data?.error || data?.message || "Agent stream error",
+							data?.actionUrl,
+							{ code: data?.code, details: data }
+						);
 					}
 					if (frame.event === "cursor" && data?.cursor) cursor = data.cursor;
 					reconnects = 0;
@@ -215,7 +734,11 @@ export class AgentClient {
 				if (error instanceof PredevAPIError) throw error;
 				if (options.signal?.aborted) return;
 				if (reconnects++ >= maxReconnects) {
-					throw new PredevAPIError(`Stream failed: ${error instanceof Error ? error.message : String(error)}`);
+					throw new PredevAPIError(
+						`Stream failed: ${
+							error instanceof Error ? error.message : String(error)
+						}`
+					);
 				}
 				continue;
 			}

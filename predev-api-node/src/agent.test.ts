@@ -127,4 +127,168 @@ describe("client.agent", () => {
 		for await (const f of parseSSE(sse("id: 7\nevent: x\ndata: a\ndata: b\n\n").body!)) frames.push(f);
 		expect(frames).toEqual([{ event: "x", data: "a\nb", id: "7" }]);
 	});
+
+	it("sessions methods and client.agent.sessions namespace hit all routes", async () => {
+		const c = client();
+
+		fetchMock.mockResolvedValueOnce(json(200, { projectId: "p1", mainSessionId: "s0", sessions: [] }));
+		await c.agent.sessions.list("p1", { includeArchived: true });
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/sessions?includeArchived=true");
+		expect(lastCall()[1].method).toBe("GET");
+
+		fetchMock.mockResolvedValueOnce(json(201, { session: { id: "s2", name: "feat-auth" } }));
+		await c.agent.createSession("p1", { name: "feat-auth", forkFromSessionId: "s0" });
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/sessions");
+		expect(lastCall()[1].method).toBe("POST");
+		expect(JSON.parse(lastCall()[1].body)).toEqual({ name: "feat-auth", forkFromSessionId: "s0" });
+
+		fetchMock.mockResolvedValueOnce(json(200, { success: true, merged: true, message: "Merged" }));
+		await c.agent.sessions.merge("p1", "s2", { targetSessionId: "s0", title: "Merge auth", autoMerge: true });
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/sessions/s2/merge");
+		expect(lastCall()[1].method).toBe("POST");
+		expect(JSON.parse(lastCall()[1].body)).toEqual({ targetSessionId: "s0", title: "Merge auth", autoMerge: true });
+
+		fetchMock.mockResolvedValueOnce(json(200, { archived: true, sessionId: "s2", message: "" }));
+		await c.agent.archiveSession("p1", "s2", { deleteBranch: true });
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/sessions/s2?deleteBranch=true");
+		expect(lastCall()[1].method).toBe("DELETE");
+	});
+
+	it("supports sprints, todos, build effort, and answerQuestion", async () => {
+		const c = client();
+
+		fetchMock.mockResolvedValueOnce(json(200, { projectId: "p1", activeBySession: {}, sprints: [] }));
+		await c.agent.listSprints("p1", { sessionId: "s1", status: ["running", "queued"], limit: 10 });
+		expect(lastCall()[0]).toBe(
+			"https://api.test/agent/projects/p1/sprints?sessionId=s1&status=running%2Cqueued&limit=10"
+		);
+
+		fetchMock.mockResolvedValueOnce(json(200, { projectId: "p1", sessionId: "s1", todos: [] }));
+		await c.agent.getTodos("p1", "s1");
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/todos?sessionId=s1");
+
+		fetchMock.mockResolvedValueOnce(json(200, { projectId: "p1", sessionId: "s1", nodeId: "n1", todos: [] }));
+		await c.agent.getTodos("p1", { sessionId: "s1", nodeId: "n1" });
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/todos?sessionId=s1&nodeId=n1");
+
+		fetchMock.mockResolvedValueOnce(json(202, { sessionId: "s1", kind: "next", effort: "high" }));
+		await c.agent.buildNext("p1", { effort: "high", maxCredits: 50 });
+		expect(JSON.parse(lastCall()[1].body)).toEqual({ effort: "high", maxCredits: 50, all: false });
+
+		fetchMock.mockResolvedValueOnce(json(202, { sessionId: null, kind: "all", effort: "medium" }));
+		await c.agent.buildAll("p1", { effort: "medium" });
+		expect(JSON.parse(lastCall()[1].body)).toEqual({ effort: "medium", all: true });
+
+		fetchMock.mockResolvedValueOnce(json(202, { sessionId: "s1", kind: "next", effort: "low" }));
+		await c.agent.build("p1", { all: false, effort: "low", task: "Add tests" });
+		expect(JSON.parse(lastCall()[1].body)).toEqual({ all: false, effort: "low", task: "Add tests" });
+
+		// answerQuestion with plain string shorthand
+		fetchMock.mockResolvedValueOnce(json(200, { answered: true, projectId: "p1", questionId: "q1" }));
+		await c.agent.answerQuestion("p1", "q1", "Use Postgres");
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/questions/q1/answer");
+		expect(JSON.parse(lastCall()[1].body)).toEqual({
+			answers: [{ questionIndex: 0, selectedOptions: [], customText: "Use Postgres" }],
+		});
+
+		// answerQuestion with structured array
+		fetchMock.mockResolvedValueOnce(json(200, { answered: true, projectId: "p1", questionId: "q2" }));
+		await c.agent.answerQuestion("p1", "q2", [{ questionIndex: 0, selectedOptions: [1] }]);
+		expect(JSON.parse(lastCall()[1].body)).toEqual({
+			answers: [{ questionIndex: 0, selectedOptions: [1] }],
+		});
+	});
+
+	it("supports schedules, commands, and webhooks CRUD + test", async () => {
+		const c = client();
+
+		fetchMock.mockResolvedValueOnce(json(200, { projectId: "p1", schedules: [] }));
+		await c.agent.listSchedules("p1");
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/schedules");
+
+		fetchMock.mockResolvedValueOnce(json(201, { schedule: { id: "sch1" } }));
+		await c.agent.schedules.create("p1", { text: "every day at 9am run smoke tests", timezone: "UTC" });
+		expect(lastCall()[1].method).toBe("POST");
+		expect(JSON.parse(lastCall()[1].body)).toEqual({ text: "every day at 9am run smoke tests", timezone: "UTC" });
+
+		fetchMock.mockResolvedValueOnce(json(200, { schedule: { id: "sch1", status: "paused" } }));
+		await c.agent.updateSchedule("p1", "sch1", { paused: true });
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/schedules/sch1");
+		expect(lastCall()[1].method).toBe("PATCH");
+		expect(JSON.parse(lastCall()[1].body)).toEqual({ paused: true });
+
+		fetchMock.mockResolvedValueOnce(json(200, { removed: true, scheduleId: "sch1" }));
+		await c.agent.deleteSchedule("p1", "sch1");
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/schedules/sch1");
+		expect(lastCall()[1].method).toBe("DELETE");
+
+		fetchMock.mockResolvedValueOnce(json(200, { ok: true, command: "compact", result: "Compacted" }));
+		await c.agent.runCommand("p1", "compact", { focus: "auth", sessionId: "s1" });
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/commands/compact");
+		expect(JSON.parse(lastCall()[1].body)).toEqual({ focus: "auth", sessionId: "s1" });
+
+		fetchMock.mockResolvedValueOnce(json(200, { projectId: "p1", webhooks: [] }));
+		await c.agent.listWebhooks("p1");
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/webhooks");
+
+		fetchMock.mockResolvedValueOnce(json(201, { webhook: { id: "wh1", secret: "whsec_abc" } }));
+		await c.agent.webhooks.create("p1", {
+			url: "https://hooks.example.com/predev",
+			events: ["run.completed", "question.asked"],
+		});
+		expect(lastCall()[1].method).toBe("POST");
+		expect(JSON.parse(lastCall()[1].body)).toEqual({
+			url: "https://hooks.example.com/predev",
+			events: ["run.completed", "question.asked"],
+		});
+
+		fetchMock.mockResolvedValueOnce(json(200, { webhook: { id: "wh1", enabled: false } }));
+		await c.agent.updateWebhook("p1", "wh1", { enabled: false });
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/webhooks/wh1");
+		expect(lastCall()[1].method).toBe("PATCH");
+
+		fetchMock.mockResolvedValueOnce(
+			json(200, { webhookId: "wh1", event: "webhook.test", delivered: true, statusCode: 200, latencyMs: 42, deliveryId: "d1" })
+		);
+		const testRes = await c.agent.testWebhook("p1", "wh1");
+		expect(testRes.delivered).toBe(true);
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/webhooks/wh1/test");
+		expect(lastCall()[1].method).toBe("POST");
+
+		fetchMock.mockResolvedValueOnce(json(200, { deleted: true, webhookId: "wh1" }));
+		await c.agent.deleteWebhook("p1", "wh1");
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/webhooks/wh1");
+		expect(lastCall()[1].method).toBe("DELETE");
+	});
+
+	it("stream yields typed ask_question, sprint.phase, background_job, subAgentId, and optional error events", async () => {
+		fetchMock.mockResolvedValueOnce(
+			sse(
+				'event: ask_question\ndata: {"messageId":"m1","questionId":"q1","toolId":"q1","status":"waiting_for_user","questions":[{"text":"DB?"}],"content":"","completed":false}\n\n',
+				'event: sprint.phase\ndata: {"phase":"implement","sprintId":"sp1","title":"Auth"}\n\n',
+				'event: background_job\ndata: {"messageId":"m2","jobId":"j1","state":"running","tool":"bash","toolId":"t2","text":"npm test","completed":false}\n\n',
+				'event: message.delta\ndata: {"messageId":"m3","delta":"hi","subAgentId":"sub-1"}\n\n',
+				'event: message\ndata: {"messageId":"m3","role":"assistant","content":"hi","completed":true,"subAgentId":"sub-1"}\n\n',
+				'event: error\ndata: {"messageId":"m4","error":"Minor failure","code":"AGENT_ERROR","subAgentId":"sub-1"}\n\n',
+				'event: done\ndata: {"state":"idle"}\n\n'
+			)
+		);
+		const events = [];
+		for await (const ev of client().agent.stream("p1", { yieldErrors: true })) {
+			events.push(ev);
+		}
+		expect(events.map((e) => e.event)).toEqual([
+			"ask_question",
+			"sprint.phase",
+			"background_job",
+			"message.delta",
+			"message",
+			"error",
+			"done",
+		]);
+		const deltaEv = events[3];
+		if (deltaEv.event === "message.delta") {
+			expect(deltaEv.data.subAgentId).toBe("sub-1");
+		}
+	});
 });

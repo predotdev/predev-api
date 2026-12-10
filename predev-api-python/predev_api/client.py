@@ -5,19 +5,71 @@ Client for the Pre.dev Architect API
 from __future__ import annotations
 
 import json
+import mimetypes
+import os
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, BinaryIO, Literal
+from urllib.parse import quote
 
 import requests
 
-from .agent import AgentClient
-from .exceptions import (
-    AuthenticationError,
-    PredevAPIError,
-    RateLimitError,
-    exception_for_code,
+from ._http import (
+    DEFAULT_RETRIES,
+    DEFAULT_RETRY_BASE_DELAY,
+    DEFAULT_TIMEOUT,
+    RETRYABLE_STATUS_CODES,
+    compute_backoff_seconds,
+    is_request_idempotent,
+    raise_for_response,
 )
+from .agent import AgentClient, parse_sse
+from .exceptions import PredevAPIError, exception_for_code
+
+_MIME_BY_EXTENSION: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".txt": "text/plain",
+    ".md": "text/plain",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+}
+
+
+def _infer_mime_type(filename: str) -> str:
+    """Infer MIME type from filename with safe fallback."""
+    guessed, _ = mimetypes.guess_type(filename)
+    if guessed:
+        return guessed
+    _, ext = os.path.splitext(filename)
+    if ext.lower() in _MIME_BY_EXTENSION:
+        return _MIME_BY_EXTENSION[ext.lower()]
+    return "application/octet-stream"
+
+
+def _apply_task_defaults(
+    tasks: list[dict[str, Any]],
+    *,
+    mode: str | None = None,
+    max_steps: int | None = None,
+    max_duration_seconds: int | None = None,
+) -> list[dict[str, Any]]:
+    if mode is None and max_steps is None and max_duration_seconds is None:
+        return tasks
+    normalized: list[dict[str, Any]] = []
+    for task in tasks:
+        copy = dict(task)
+        if mode is not None and "mode" not in copy:
+            copy["mode"] = mode
+        if max_steps is not None and "maxSteps" not in copy:
+            copy["maxSteps"] = max_steps
+        if max_duration_seconds is not None and "maxDurationSeconds" not in copy:
+            copy["maxDurationSeconds"] = max_duration_seconds
+        normalized.append(copy)
+    return normalized
 
 
 @dataclass
@@ -263,34 +315,77 @@ class PredevAPI:
     """
     Client for interacting with the Pre.dev Architect API.
 
-    The API offers two main endpoints:
-    - Fast Spec: Generate comprehensive specs quickly (ideal for MVPs and prototypes)
-    - Deep Spec: Generate ultra-detailed specs for complex systems (enterprise-grade depth)
-
     Args:
         api_key: Your API key from pre.dev settings
         base_url: Base URL for the API (default: https://api.pre.dev)
-
-    Example:
-        >>> from predev_api import PredevAPI
-        >>> client = PredevAPI(api_key="your_api_key")
-        >>> result = client.fast_spec("Build a task management app")
-        >>> print(result)
+        timeout: Request timeout in seconds (default: 60.0)
+        retries: Automatic exponential-backoff retries on 429/502/503/504
+            for idempotent requests (default: 2)
+        headers: Optional custom headers merged into every request
     """
 
-    def __init__(self, api_key: str, base_url: str = "https://api.pre.dev"):
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = "https://api.pre.dev",
+        timeout: float = DEFAULT_TIMEOUT,
+        retries: int = DEFAULT_RETRIES,
+        headers: dict[str, str] | None = None,
+    ):
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.retries = retries
 
-        # Set up headers with Authorization Bearer token
-        self.headers = {
+        # Set up headers with Authorization Bearer token + optional custom headers
+        self.headers: dict[str, str] = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
+        if headers:
+            self.headers.update(headers)
 
         #: Build with the pre.dev agent: create a project, send messages,
-        #: stream events, build the plan, check status, stop.
+        #: stream events, manage sessions/sprints/todos/schedules/commands/webhooks,
+        #: build the plan, check status, stop.
         self.agent = AgentClient(self)
+
+    def _request_with_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        idempotent: bool | None = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> requests.Response:
+        req_headers = headers if headers is not None else self.headers
+        allow_retry = is_request_idempotent(method, req_headers, idempotent)
+        max_retries = max(0, self.retries) if allow_retry else 0
+        request_fn = getattr(requests, method.lower())
+        req_timeout = self.timeout if timeout is None else timeout
+
+        attempt = 0
+        while True:
+            try:
+                response = request_fn(
+                    url, headers=req_headers, timeout=req_timeout, **kwargs
+                )
+            except requests.RequestException as e:
+                raise PredevAPIError(f"Request failed: {e!s}") from e
+
+            if attempt < max_retries and response.status_code in RETRYABLE_STATUS_CODES:
+                delay = compute_backoff_seconds(
+                    attempt, response, DEFAULT_RETRY_BASE_DELAY
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                attempt += 1
+                continue
+
+            self._handle_response(response)
+            return response
 
     def fast_spec(
         self,
@@ -299,33 +394,7 @@ class PredevAPI:
         doc_urls: list[str] | None = None,
         file: str | BinaryIO | None = None,
     ) -> SpecResponse:
-        """
-        Generate a fast specification for your project.
-
-        Perfect for MVPs and prototypes with balanced depth and speed.
-
-        Args:
-            input_text: Description of the project or feature to generate specs for
-            current_context: Existing project/codebase context. When omitted, generates
-                           full new project spec. When provided, generates feature addition spec.
-            doc_urls: Array of documentation URLs to reference (e.g., API docs, design systems)
-            file: Optional file to upload (file path as string or file-like object)
-
-        Returns:
-            API response as SpecResponse object
-
-        Raises:
-            AuthenticationError: If authentication fails
-            RateLimitError: If rate limit is exceeded
-            PredevAPIError: For other API errors
-
-        Example:
-            >>> client = PredevAPI(api_key="your_key")
-            >>> result = client.fast_spec(
-            ...     input_text="Build a task management app with team collaboration",
-            ...     file="path/to/architecture.pdf"
-            ... )
-        """
+        """Generate a fast specification for your project."""
         return self._make_request(
             endpoint="/fast-spec",
             input_text=input_text,
@@ -341,34 +410,7 @@ class PredevAPI:
         doc_urls: list[str] | None = None,
         file: str | BinaryIO | None = None,
     ) -> SpecResponse:
-        """
-        Generate a deep specification for your project.
-
-        Ultra-detailed specifications for complex systems with enterprise-grade depth
-        and comprehensive analysis.
-
-        Args:
-            input_text: Description of the project or feature to generate specs for
-            current_context: Existing project/codebase context. When omitted, generates
-                           full new project spec. When provided, generates feature addition spec.
-            doc_urls: Array of documentation URLs to reference (e.g., API docs, design systems)
-            file: Optional file to upload (file path as string or file-like object)
-
-        Returns:
-            API response as SpecResponse object
-
-        Raises:
-            AuthenticationError: If authentication fails
-            RateLimitError: If rate limit is exceeded
-            PredevAPIError: For other API errors
-
-        Example:
-            >>> client = PredevAPI(api_key="your_key")
-            >>> result = client.deep_spec(
-            ...     input_text="Build an enterprise resource planning system",
-            ...     file="path/to/requirements.doc"
-            ... )
-        """
+        """Generate a deep specification for your project."""
         return self._make_request(
             endpoint="/deep-spec",
             input_text=input_text,
@@ -384,36 +426,7 @@ class PredevAPI:
         doc_urls: list[str] | None = None,
         file: str | BinaryIO | None = None,
     ) -> AsyncResponse:
-        """
-        Generate a fast specification asynchronously for your project.
-
-        Perfect for MVPs and prototypes with balanced depth and speed.
-        Returns immediately with a request ID for polling the status.
-
-        Args:
-            input_text: Description of the project or feature to generate specs for
-            current_context: Existing project/codebase context. When omitted, generates
-                           full new project spec. When provided, generates feature addition spec.
-            doc_urls: Array of documentation URLs to reference (e.g., API docs, design systems)
-            file: Optional file to upload (file path as string or file-like object)
-
-        Returns:
-            API response as AsyncResponse object with specId for polling
-
-        Raises:
-            AuthenticationError: If authentication fails
-            RateLimitError: If rate limit is exceeded
-            PredevAPIError: For other API errors
-
-        Example:
-            >>> client = PredevAPI(api_key="your_key")
-            >>> result = client.fast_spec_async(
-            ...     input_text="Build a task management app with team collaboration",
-            ...     file="path/to/architecture.pdf"
-            ... )
-            >>> # Poll for status using result.specId
-            >>> status = client.get_spec_status(result.specId)
-        """
+        """Generate a fast specification asynchronously for your project."""
         return self._make_request_async(
             endpoint="/fast-spec",
             input_text=input_text,
@@ -429,36 +442,7 @@ class PredevAPI:
         doc_urls: list[str] | None = None,
         file: str | BinaryIO | None = None,
     ) -> AsyncResponse:
-        """
-        Generate a deep specification asynchronously for your project.
-
-        Ultra-detailed specifications for complex systems with enterprise-grade depth
-        and comprehensive analysis. Returns immediately with a request ID for polling the status.
-
-        Args:
-            input_text: Description of the project or feature to generate specs for
-            current_context: Existing project/codebase context. When omitted, generates
-                           full new project spec. When provided, generates feature addition spec.
-            doc_urls: Array of documentation URLs to reference (e.g., API docs, design systems)
-            file: Optional file to upload (file path as string or file-like object)
-
-        Returns:
-            API response as AsyncResponse object with specId for polling
-
-        Raises:
-            AuthenticationError: If authentication fails
-            RateLimitError: If rate limit is exceeded
-            PredevAPIError: For other API errors
-
-        Example:
-            >>> client = PredevAPI(api_key="your_key")
-            >>> result = client.deep_spec_async(
-            ...     input_text="Build an enterprise resource planning system",
-            ...     file="path/to/requirements.doc"
-            ... )
-            >>> # Poll for status using result.specId
-            >>> status = client.get_spec_status(result.specId)
-        """
+        """Generate a deep specification asynchronously for your project."""
         return self._make_request_async(
             endpoint="/deep-spec",
             input_text=input_text,
@@ -468,31 +452,36 @@ class PredevAPI:
         )
 
     def get_spec_status(self, spec_id: str) -> SpecResponse:
+        """Get the status of an async specification generation request."""
+        url = f"{self.base_url}/spec-status/{quote(spec_id, safe='')}"
+        response = self._request_with_retry("GET", url)
+        return response.json()
+
+    def get_plan(
+        self,
+        project_id: str | None = None,
+        *,
+        spec_id: str | None = None,
+        format: Literal["json", "markdown"] | None = None,
+    ) -> dict[str, Any] | str:
+        """Fetch the verified plan of a project (``GET /get-plan``).
+
+        Pass either ``project_id`` or ``spec_id``. Set ``format="markdown"``
+        to return the Markdown rendering as a plain string.
         """
-        Get the status of an async specification generation request.
+        params: dict[str, str] = {}
+        if project_id is not None:
+            params["projectId"] = project_id
+        if spec_id is not None:
+            params["specId"] = spec_id
+        if format is not None:
+            params["format"] = format
 
-        Args:
-            spec_id: The ID of the specification request
-
-        Returns:
-            API response with status information
-
-        Raises:
-            AuthenticationError: If authentication fails
-            PredevAPIError: For other API errors
-
-        Example:
-            >>> client = PredevAPI(api_key="your_key")
-            >>> status = client.get_spec_status("spec_123")
-        """
-        url = f"{self.base_url}/spec-status/{spec_id}"
-
-        try:
-            response = requests.get(url, headers=self.headers, timeout=60)
-            self._handle_response(response)
-            return response.json()
-        except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {e!s}") from e
+        url = f"{self.base_url}/get-plan"
+        response = self._request_with_retry("GET", url, params=params)
+        if format == "markdown":
+            return response.text
+        return response.json()
 
     def list_specs(
         self,
@@ -501,33 +490,9 @@ class PredevAPI:
         endpoint: Literal["fast_spec", "deep_spec"] | None = None,
         status: Literal["pending", "processing", "completed", "failed"] | None = None,
     ) -> ListSpecsResponse:
-        """
-        List all specs with optional filtering and pagination.
-
-        Args:
-            limit: Results per page (1-100, default: 20)
-            skip: Offset for pagination (default: 0)
-            endpoint: Filter by endpoint type
-            status: Filter by status
-
-        Returns:
-            ListSpecsResponse with specs array and pagination metadata
-
-        Raises:
-            AuthenticationError: If authentication fails
-            PredevAPIError: For other API errors
-
-        Example:
-            >>> client = PredevAPI(api_key="your_key")
-            >>> # Get first 20 specs
-            >>> result = client.list_specs()
-            >>> # Get completed specs only
-            >>> completed = client.list_specs(status='completed')
-            >>> # Paginate: get specs 20-40
-            >>> page2 = client.list_specs(skip=20, limit=20)
-        """
+        """List all specs with optional filtering and pagination."""
         url = f"{self.base_url}/list-specs"
-        params = {}
+        params: dict[str, Any] = {}
 
         if limit is not None:
             params["limit"] = limit
@@ -538,14 +503,8 @@ class PredevAPI:
         if status is not None:
             params["status"] = status
 
-        try:
-            response = requests.get(
-                url, headers=self.headers, params=params, timeout=60
-            )
-            self._handle_response(response)
-            return response.json()
-        except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {e!s}") from e
+        response = self._request_with_retry("GET", url, params=params)
+        return response.json()
 
     def find_specs(
         self,
@@ -555,34 +514,9 @@ class PredevAPI:
         endpoint: Literal["fast_spec", "deep_spec"] | None = None,
         status: Literal["pending", "processing", "completed", "failed"] | None = None,
     ) -> ListSpecsResponse:
-        """
-        Search for specs using regex patterns.
-
-        Args:
-            query: REQUIRED - Regex pattern (case-insensitive)
-            limit: Results per page (1-100, default: 20)
-            skip: Offset for pagination (default: 0)
-            endpoint: Filter by endpoint type
-            status: Filter by status
-
-        Returns:
-            ListSpecsResponse with matching specs and pagination metadata
-
-        Raises:
-            AuthenticationError: If authentication fails
-            PredevAPIError: For other API errors
-
-        Example:
-            >>> client = PredevAPI(api_key="your_key")
-            >>> # Search for "payment" specs
-            >>> result = client.find_specs(query='payment')
-            >>> # Search for specs starting with "Build"
-            >>> builds = client.find_specs(query='^Build')
-            >>> # Search: only completed specs mentioning "auth"
-            >>> auth = client.find_specs(query='auth', status='completed')
-        """
+        """Search for specs using regex patterns."""
         url = f"{self.base_url}/find-specs"
-        params = {"query": query}
+        params: dict[str, Any] = {"query": query}
 
         if limit is not None:
             params["limit"] = limit
@@ -593,68 +527,26 @@ class PredevAPI:
         if status is not None:
             params["status"] = status
 
-        try:
-            response = requests.get(
-                url, headers=self.headers, params=params, timeout=60
-            )
-            self._handle_response(response)
-            return response.json()
-        except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {e!s}") from e
+        response = self._request_with_retry("GET", url, params=params)
+        return response.json()
 
     def get_credits_balance(self) -> CreditsBalanceResponse:
-        """
-        Get the current credits balance for the API key.
-
-        Returns:
-            CreditsBalanceResponse with credits remaining
-
-        Raises:
-            AuthenticationError: If authentication fails
-            PredevAPIError: For other API errors
-
-        Example:
-            >>> client = PredevAPI(api_key="your_key")
-            >>> balance = client.get_credits_balance()
-            >>> print(balance.creditsRemaining)
-        """
+        """Get the current credits balance for the API key."""
         url = f"{self.base_url}/credits-balance"
-
-        try:
-            response = requests.get(url, headers=self.headers, timeout=60)
-            self._handle_response(response)
-            data = response.json()
-            return CreditsBalanceResponse(
-                success=data["success"], creditsRemaining=data["creditsRemaining"]
-            )
-        except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {e!s}") from e
+        response = self._request_with_retry("GET", url)
+        data = response.json()
+        return CreditsBalanceResponse(
+            success=data["success"], creditsRemaining=data["creditsRemaining"]
+        )
 
     def get_browser_agent(
         self, batch_id: str, include_events: bool = False
     ) -> dict[str, Any]:
-        """
-        Get the status + results of a browser-agent batch by ID.
-
-        Works for both in-progress and completed batches - use with run_async=True
-        submissions to poll for progress. Set include_events=True to get the
-        full timeline (screenshots, plans, actions, validations) for each task.
-
-        Args:
-            batch_id: The batch ID returned from browser_agent()
-            include_events: Include full event timeline (can be large due to screenshots)
-
-        Returns:
-            Dict with id, total, completed, results, totalCreditsUsed, status
-        """
+        """Get the status + results of a browser-agent batch by ID."""
         qs = "?includeEvents=true" if include_events else ""
-        url = f"{self.base_url}/browser-agent/{batch_id}{qs}"
-        try:
-            response = requests.get(url, headers=self.headers, timeout=60)
-            self._handle_response(response)
-            return response.json()
-        except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {e!s}") from e
+        url = f"{self.base_url}/browser-agent/{quote(batch_id, safe='')}{qs}"
+        response = self._request_with_retry("GET", url)
+        return response.json()
 
     def list_browser_agents(
         self,
@@ -662,17 +554,7 @@ class PredevAPI:
         skip: int | None = None,
         status: str | None = None,
     ) -> dict[str, Any]:
-        """
-        List browser-agent runs for the authenticated caller. Sorted by most recent.
-
-        Args:
-            limit: Page size (1-100, default 20)
-            skip: Offset for pagination
-            status: Optional filter ('processing' | 'completed')
-
-        Returns:
-            Dict with keys: batches, total, hasMore
-        """
+        """List browser-agent runs for the authenticated caller. Sorted by most recent."""
         params: dict[str, Any] = {}
         if limit is not None:
             params["limit"] = limit
@@ -681,28 +563,58 @@ class PredevAPI:
         if status is not None:
             params["status"] = status
         url = f"{self.base_url}/list-browser-agents"
-        try:
-            response = requests.get(
-                url, headers=self.headers, params=params, timeout=60
-            )
-            self._handle_response(response)
-            return response.json()
-        except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {e!s}") from e
+        response = self._request_with_retry("GET", url, params=params)
+        return response.json()
 
     def browser_agent_status(self) -> dict[str, Any]:
-        """
-        Caller's live queue snapshot. Useful for watching in-flight work
-        against the per-user queue cap (1000 live tasks).
-
-        Returns:
-            Dict with keys: userId, running, claimed, pending, total, cap
-        """
+        """Caller's live queue snapshot."""
         url = f"{self.base_url}/browser-agent-status"
+        response = self._request_with_retry("GET", url)
+        return response.json()
+
+    def get_browser_agent_capacity(self) -> dict[str, Any]:
+        """Global browser-agent sandbox pool & queue capacity snapshot (``GET /browser-agent-capacity``)."""
+        url = f"{self.base_url}/browser-agent-capacity"
+        response = self._request_with_retry("GET", url)
+        return response.json()
+
+    def stream_browser_agent(self, batch_id: str) -> Iterator[dict[str, Any]]:
+        """Attach to an existing browser-agent batch via SSE (``GET /browser-agent/{id}/stream``).
+
+        Yields dicts with ``event`` and ``data`` keys (``snapshot``,
+        ``batch_meta``, ``task_event``, ``task_result``, ``done``). Raises typed
+        exceptions on ``error`` frames.
+        """
+        url = f"{self.base_url}/browser-agent/{quote(batch_id, safe='')}/stream"
+        headers = {**self.headers, "Accept": "text/event-stream"}
         try:
-            response = requests.get(url, headers=self.headers, timeout=30)
+            response = requests.get(
+                url,
+                headers=headers,
+                stream=True,
+                timeout=(10, self.timeout),
+            )
             self._handle_response(response)
-            return response.json()
+            try:
+                for frame in parse_sse(response.iter_lines(decode_unicode=True)):
+                    try:
+                        data = json.loads(frame["data"])
+                    except ValueError:
+                        continue
+                    if frame["event"] == "error" and isinstance(data, dict):
+                        raise exception_for_code(
+                            data.get("code"),
+                            data.get("error")
+                            or data.get("message")
+                            or "Browser agent error",
+                            data.get("actionUrl") or data.get("action_url"),
+                            details=data,
+                        )
+                    yield {"event": frame["event"], "data": data}
+                    if frame["event"] == "done":
+                        return
+            finally:
+                response.close()
         except requests.RequestException as e:
             raise PredevAPIError(f"Request failed: {e!s}") from e
 
@@ -712,103 +624,97 @@ class PredevAPI:
         concurrency: int | None = None,
         stream: bool = False,
         run_async: bool = False,
+        *,
+        mode: Literal["auto", "extract", "agent"] | None = None,
+        max_steps: int | None = None,
+        max_duration_seconds: int | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any] | Iterator[dict[str, Any]]:
-        """
-        Run browser-agent automation tasks - scrape data, fill forms, navigate pages.
-
-        Always pass an array of tasks (even for a single task). Each task has a
-        url and optional instruction, input, and output schema.
-
-        Args:
-            tasks: Array of tasks. Each task has:
-                - url (str, required): URL to navigate to
-                - instruction (str, optional): What to do on the page
-                - input (dict, optional): Form values / input data
-                - output (dict, optional): JSON Schema for structured output
-            concurrency: Parallel browsers (default 5, max 20)
-            stream: If True, returns an iterator of SSE events instead of
-                    waiting for all tasks to complete
-            run_async: If True, returns immediately with the batch id; poll
-                    get_browser_agent(id) for progress.
-
-        Returns:
-            Without stream: Dict with id, total, completed, results, totalCreditsUsed
-            With stream: Iterator yielding dicts with 'event' and 'data' keys:
-                - event='task_event': real-time events (navigation, screenshot, plan, action, etc.)
-                - event='task_result': a single task completed
-                - event='done': batch complete (data is the full result)
-                - event='error': fatal error
-
-        Example:
-            >>> # Standard mode
-            >>> result = client.browser_agent([
-            ...     {"url": "https://example.com", "output": {"type": "object", "properties": {"heading": {"type": "string"}}}}
-            ... ])
-            >>> print(result["results"][0]["data"])
-            >>>
-            >>> # Stream mode
-            >>> for msg in client.browser_agent([...], stream=True):
-            ...     if msg["event"] == "done":
-            ...         print("Done:", msg["data"]["totalCreditsUsed"], "credits")
-        """
+        """Run browser-agent automation tasks - scrape data, fill forms, navigate pages."""
+        normalized_tasks = _apply_task_defaults(
+            tasks,
+            mode=mode,
+            max_steps=max_steps,
+            max_duration_seconds=max_duration_seconds,
+        )
         if stream:
-            return self._browser_agent_stream(tasks, concurrency)
+            return self._browser_agent_stream(
+                normalized_tasks,
+                concurrency=concurrency,
+                idempotency_key=idempotency_key,
+            )
 
         url = f"{self.base_url}/browser-agent"
-        payload: dict[str, Any] = {"tasks": tasks}
+        payload: dict[str, Any] = {"tasks": normalized_tasks}
         if concurrency is not None:
             payload["concurrency"] = concurrency
         if run_async:
             payload["async"] = True
+        if idempotency_key:
+            payload["idempotencyKey"] = idempotency_key
 
-        try:
-            response = requests.post(
-                url, headers=self.headers, json=payload, timeout=300
-            )
-            self._handle_response(response)
-            return response.json()
-        except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {e!s}") from e
+        headers = (
+            {**self.headers, "Idempotency-Key": idempotency_key}
+            if idempotency_key
+            else self.headers
+        )
+
+        response = self._request_with_retry(
+            "POST",
+            url,
+            headers=headers,
+            json=payload,
+            idempotent=bool(idempotency_key),
+        )
+        return response.json()
 
     def _browser_agent_stream(
-        self, tasks: list[dict[str, Any]], concurrency: int | None = None
+        self,
+        tasks: list[dict[str, Any]],
+        concurrency: int | None = None,
+        idempotency_key: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """SSE streaming implementation for browser_agent."""
         url = f"{self.base_url}/browser-agent"
         payload: dict[str, Any] = {"tasks": tasks, "stream": True}
         if concurrency is not None:
             payload["concurrency"] = concurrency
+        if idempotency_key:
+            payload["idempotencyKey"] = idempotency_key
+
+        headers = (
+            {**self.headers, "Idempotency-Key": idempotency_key}
+            if idempotency_key
+            else self.headers
+        )
 
         try:
             response = requests.post(
-                url, headers=self.headers, json=payload, stream=True, timeout=300
+                url,
+                headers=headers,
+                json=payload,
+                stream=True,
+                timeout=max(self.timeout, 300.0),
             )
             self._handle_response(response)
-
-            current_event = ""
-            for line in response.iter_lines(decode_unicode=True):
-                if not line:
-                    continue
-                if line.startswith(":"):
-                    continue
-                if line.startswith("event: "):
-                    current_event = line[7:].strip()
-                elif line.startswith("data: ") and current_event:
-                    data = json.loads(line[6:])
-                    # Mid-stream `error` events carry the same
-                    # `{ error, code, actionUrl? }` shape the REST endpoints
-                    # do — surface them as typed exceptions so callers can
-                    # `except InsufficientCreditsError` cleanly.
-                    if current_event == "error" and isinstance(data, dict):
+            try:
+                for frame in parse_sse(response.iter_lines(decode_unicode=True)):
+                    try:
+                        data = json.loads(frame["data"])
+                    except ValueError:
+                        continue
+                    if frame["event"] == "error" and isinstance(data, dict):
                         raise exception_for_code(
                             data.get("code"),
                             data.get("error")
                             or data.get("message")
                             or "Browser agent error",
                             data.get("actionUrl") or data.get("action_url"),
+                            details=data,
                         )
-                    yield {"event": current_event, "data": data}
-                    current_event = ""
+                    yield {"event": frame["event"], "data": data}
+            finally:
+                response.close()
         except requests.RequestException as e:
             raise PredevAPIError(f"Request failed: {e!s}") from e
 
@@ -828,7 +734,7 @@ class PredevAPI:
                 url, input_text, current_context, doc_urls, file
             )
 
-        payload = {"input": input_text}
+        payload: dict[str, Any] = {"input": input_text}
 
         if current_context is not None:
             payload["currentContext"] = current_context
@@ -836,14 +742,8 @@ class PredevAPI:
         if doc_urls is not None:
             payload["docURLs"] = doc_urls
 
-        try:
-            response = requests.post(
-                url, headers=self.headers, json=payload, timeout=300
-            )
-            self._handle_response(response)
-            return response.json()
-        except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {e!s}") from e
+        response = self._request_with_retry("POST", url, json=payload)
+        return response.json()
 
     def _make_request_async(
         self,
@@ -861,7 +761,7 @@ class PredevAPI:
                 url, input_text, current_context, doc_urls, file
             )
 
-        payload = {"input": input_text, "async": True}
+        payload: dict[str, Any] = {"input": input_text, "async": True}
 
         if current_context is not None:
             payload["currentContext"] = current_context
@@ -869,14 +769,15 @@ class PredevAPI:
         if doc_urls is not None:
             payload["docURLs"] = doc_urls
 
-        try:
-            response = requests.post(
-                url, headers=self.headers, json=payload, timeout=300
-            )
-            self._handle_response(response)
-            return response.json()
-        except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {e!s}") from e
+        response = self._request_with_retry("POST", url, json=payload)
+        return response.json()
+
+    def _multipart_headers(self) -> dict[str, str]:
+        return {
+            key: value
+            for key, value in self.headers.items()
+            if key.lower() != "content-type"
+        }
 
     def _make_request_with_file(
         self,
@@ -887,30 +788,24 @@ class PredevAPI:
         file: str | BinaryIO,
     ) -> SpecResponse:
         """Make a POST request with file upload."""
-        headers = {
-            key: value
-            for key, value in self.headers.items()
-            if key.lower() != "content-type"
-        }
-
-        data = {"input": input_text}
+        headers = self._multipart_headers()
+        data: dict[str, str] = {"input": input_text}
 
         if current_context is not None:
             data["currentContext"] = current_context
 
         if doc_urls is not None:
-            data["docURLs"] = doc_urls
+            data["docURLs"] = json.dumps(doc_urls)
 
-        files = self._prepare_file(file)
-
+        files, owned_handle = self._prepare_file(file)
         try:
-            response = requests.post(
-                url, headers=headers, data=data, files=files, timeout=300
+            response = self._request_with_retry(
+                "POST", url, headers=headers, data=data, files=files
             )
-            self._handle_response(response)
             return response.json()
-        except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {e!s}") from e
+        finally:
+            if owned_handle is not None:
+                owned_handle.close()
 
     def _make_request_with_file_async(
         self,
@@ -921,81 +816,44 @@ class PredevAPI:
         file: str | BinaryIO,
     ) -> AsyncResponse:
         """Make an async POST request with file upload."""
-        headers = {
-            key: value
-            for key, value in self.headers.items()
-            if key.lower() != "content-type"
-        }
-
-        data = {"input": input_text, "async": "true"}
+        headers = self._multipart_headers()
+        data: dict[str, str] = {"input": input_text, "async": "true"}
 
         if current_context is not None:
             data["currentContext"] = current_context
 
         if doc_urls is not None:
-            data["docURLs"] = doc_urls
+            data["docURLs"] = json.dumps(doc_urls)
 
-        files = self._prepare_file(file)
-
+        files, owned_handle = self._prepare_file(file)
         try:
-            response = requests.post(
-                url, headers=headers, data=data, files=files, timeout=300
+            response = self._request_with_retry(
+                "POST", url, headers=headers, data=data, files=files
             )
-            self._handle_response(response)
             return response.json()
-        except requests.RequestException as e:
-            raise PredevAPIError(f"Request failed: {e!s}") from e
+        finally:
+            if owned_handle is not None:
+                owned_handle.close()
 
-    def _prepare_file(self, file: str | BinaryIO) -> dict[str, Any]:
-        """Prepare file for multipart upload."""
+    def _prepare_file(
+        self, file: str | BinaryIO
+    ) -> tuple[dict[str, tuple[str, BinaryIO, str]], BinaryIO | None]:
+        """Prepare file for multipart upload with inferred MIME content-type."""
         if isinstance(file, str):
-            # requests reads and closes the handle when it sends the upload.
             file_handle = open(file, "rb")  # noqa: SIM115
-            filename = file.split("/")[-1]
-            return {"file": (filename, file_handle)}
-        else:
-            filename = getattr(file, "name", "upload.txt")
-            return {"file": (filename, file)}
+            filename = os.path.basename(file) or "upload.txt"
+            content_type = _infer_mime_type(filename)
+            return {"file": (filename, file_handle, content_type)}, file_handle
+
+        raw_name = getattr(file, "name", None)
+        filename = (
+            os.path.basename(raw_name)
+            if isinstance(raw_name, str) and raw_name
+            else "upload.txt"
+        )
+        content_type = _infer_mime_type(filename)
+        return {"file": (filename, file, content_type)}, None
 
     def _handle_response(self, response: requests.Response) -> None:
-        """Handle API response and raise appropriate exceptions.
-
-        Browser-task gating errors come back as a structured body
-        ``{"error": ..., "code": ..., "actionUrl": ...}`` (HTTP 402 / 429 /
-        400). We parse the body before short-circuiting on status code so
-        ``code: SUBSCRIPTION_REQUIRED`` becomes :class:`SubscriptionRequiredError`
-        with its ``action_url`` populated, instead of a generic
-        :class:`PredevAPIError`.
-        """
-        if response.status_code == 200:
-            return
-
-        # Try to parse the structured error body up front.
-        error_body = None
-        error_message = "Unknown error"
-        try:
-            error_body = response.json()
-            error_message = (
-                error_body.get("error") or error_body.get("message") or str(error_body)
-            )
-        except ValueError:  # not JSON
-            error_message = response.text or f"HTTP {response.status_code}"
-
-        # Structured `code` wins — covers SUBSCRIPTION_REQUIRED /
-        # INSUFFICIENT_CREDITS / QUEUE_FULL / BATCH_TOO_LARGE / RATE_LIMITED.
-        if isinstance(error_body, dict) and error_body.get("code"):
-            raise exception_for_code(
-                error_body["code"],
-                error_message,
-                error_body.get("actionUrl") or error_body.get("action_url"),
-            )
-
-        if response.status_code == 401:
-            raise AuthenticationError("Invalid API key")
-
-        if response.status_code == 429:
-            raise RateLimitError(error_message)
-
-        raise PredevAPIError(
-            f"API request failed with status {response.status_code}: {error_message}"
-        )
+        """Handle API response and raise appropriate exceptions."""
+        raise_for_response(response)

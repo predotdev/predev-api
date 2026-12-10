@@ -1,21 +1,42 @@
 """
 predev_api - Python client for the Pre.dev Architect API
 
-Generate comprehensive software specifications using AI.
+Generate comprehensive software specifications, run browser agents,
+and build with the pre.dev agent API.
 """
 
-from .agent import AgentClient
+from .agent import (
+    AgentAskQuestionData,
+    AgentBackgroundJobData,
+    AgentClient,
+    AgentCommandName,
+    AgentCursorData,
+    AgentDoneData,
+    AgentEffort,
+    AgentErrorData,
+    AgentEvent,
+    AgentMessageData,
+    AgentMessageDeltaData,
+    AgentSprintPhaseData,
+    AgentSprintStatus,
+    AgentStatusData,
+    AgentToolData,
+    parse_sse,
+)
 from .client import (
     AlternativeTechStackItemApi,
+    AsyncResponse,
     CodingAgentMilestone,
     CodingAgentSpecJson,
     CodingAgentStory,
     CodingAgentSubTask,
+    CreditsBalanceResponse,
     HelpfulLink,
     HumanSpecJson,
     HumanSpecMilestone,
     HumanSpecStory,
     HumanSpecSubTask,
+    ListSpecsResponse,
     PredevAPI,
     SpecCoreFunctionality,
     SpecEnrichedTechStackItem,
@@ -38,23 +59,41 @@ from .exceptions import (
     SubscriptionRequiredError,
     exception_for_code,
 )
+from .webhooks import verify_webhook_signature
 
 __version__ = "1.2.0"
 __all__ = [
+    "AgentAskQuestionData",
+    "AgentBackgroundJobData",
     "AgentClient",
+    "AgentCommandName",
+    "AgentCursorData",
+    "AgentDoneData",
+    "AgentEffort",
+    "AgentErrorData",
+    "AgentEvent",
+    "AgentMessageData",
+    "AgentMessageDeltaData",
+    "AgentSprintPhaseData",
+    "AgentSprintStatus",
+    "AgentStatusData",
+    "AgentToolData",
     "AlternativeTechStackItemApi",
+    "AsyncResponse",
     "AuthenticationError",
     "BatchTooLargeError",
     "CodingAgentMilestone",
     "CodingAgentSpecJson",
     "CodingAgentStory",
     "CodingAgentSubTask",
+    "CreditsBalanceResponse",
     "HelpfulLink",
     "HumanSpecJson",
     "HumanSpecMilestone",
     "HumanSpecStory",
     "HumanSpecSubTask",
     "InsufficientCreditsError",
+    "ListSpecsResponse",
     "PredevAPI",
     "PredevAPIError",
     "QueueFullError",
@@ -71,4 +110,6 @@ __all__ = [
     "SubscriptionRequiredError",
     "ZippedDocsUrl",
     "exception_for_code",
+    "parse_sse",
+    "verify_webhook_signature",
 ]

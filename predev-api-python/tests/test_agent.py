@@ -169,3 +169,231 @@ def test_stream_error_event_raises(mock_get):
 def test_parse_sse_multiline_and_id():
     frames = list(parse_sse(iter(["id: 7", "event: x", "data: a", "data: b", ""])))
     assert frames == [{"event": "x", "data": "a\nb", "id": "7"}]
+
+
+@patch("predev_api.agent.requests.delete")
+@patch("predev_api.agent.requests.post")
+@patch("predev_api.agent.requests.get")
+def test_sessions_methods_and_namespace(mock_get, mock_post, mock_delete):
+    c = client()
+
+    mock_get.return_value = response(
+        200, {"projectId": "p1", "mainSessionId": "s0", "sessions": []}
+    )
+    c.agent.sessions.list("p1", include_archived=True)
+    assert mock_get.call_args[0][0] == f"{BASE}/agent/projects/p1/sessions"
+    assert mock_get.call_args[1]["params"] == {"includeArchived": "true"}
+
+    mock_post.return_value = response(201, {"session": {"id": "s2", "name": "fork1"}})
+    c.agent.create_session("p1", name="fork1", fork_from_session_id="s0")
+    assert mock_post.call_args[0][0] == f"{BASE}/agent/projects/p1/sessions"
+    assert mock_post.call_args[1]["json"] == {
+        "name": "fork1",
+        "forkFromSessionId": "s0",
+    }
+
+    mock_post.return_value = response(
+        200, {"success": True, "merged": True, "message": "Merged"}
+    )
+    c.agent.sessions.merge(
+        "p1", "s2", target_session_id="s0", title="Merge fork", auto_merge=True
+    )
+    assert mock_post.call_args[0][0] == f"{BASE}/agent/projects/p1/sessions/s2/merge"
+    assert mock_post.call_args[1]["json"] == {
+        "targetSessionId": "s0",
+        "title": "Merge fork",
+        "autoMerge": True,
+    }
+
+    mock_delete.return_value = response(
+        200, {"archived": True, "sessionId": "s2", "message": ""}
+    )
+    c.agent.archive_session("p1", "s2", delete_branch=True)
+    assert mock_delete.call_args[0][0] == f"{BASE}/agent/projects/p1/sessions/s2"
+    assert mock_delete.call_args[1]["params"] == {"deleteBranch": "true"}
+
+
+@patch("predev_api.agent.requests.post")
+@patch("predev_api.agent.requests.get")
+def test_sprints_todos_build_effort_and_answer_question(mock_get, mock_post):
+    c = client()
+
+    mock_get.return_value = response(
+        200, {"projectId": "p1", "activeBySession": {}, "sprints": []}
+    )
+    c.agent.list_sprints("p1", session_id="s1", status=["running", "queued"], limit=10)
+    assert mock_get.call_args[0][0] == f"{BASE}/agent/projects/p1/sprints"
+    assert mock_get.call_args[1]["params"] == {
+        "sessionId": "s1",
+        "status": "running,queued",
+        "limit": 10,
+    }
+
+    mock_get.return_value = response(
+        200, {"projectId": "p1", "sessionId": "s1", "todos": []}
+    )
+    c.agent.get_todos("p1", session_id="s1", node_id="n1")
+    assert mock_get.call_args[0][0] == f"{BASE}/agent/projects/p1/todos"
+    assert mock_get.call_args[1]["params"] == {"sessionId": "s1", "nodeId": "n1"}
+
+    mock_post.return_value = response(
+        202, {"sessionId": "s1", "kind": "next", "effort": "high"}
+    )
+    c.agent.build_next("p1", effort="high", max_credits=25)
+    assert mock_post.call_args[1]["json"] == {
+        "all": False,
+        "maxCredits": 25,
+        "effort": "high",
+    }
+
+    c.agent.build_all("p1", effort="medium")
+    assert mock_post.call_args[1]["json"] == {"all": True, "effort": "medium"}
+
+    c.agent.build("p1", all=False, task="Ship API", effort="low")
+    assert mock_post.call_args[1]["json"] == {
+        "all": False,
+        "task": "Ship API",
+        "effort": "low",
+    }
+
+    mock_post.return_value = response(
+        200, {"answered": True, "projectId": "p1", "questionId": "q1"}
+    )
+    c.agent.answer_question("p1", "q1", "Use PostgreSQL")
+    assert mock_post.call_args[0][0] == f"{BASE}/agent/projects/p1/questions/q1/answer"
+    assert mock_post.call_args[1]["json"] == {
+        "answers": [
+            {
+                "questionIndex": 0,
+                "selectedOptions": [],
+                "customText": "Use PostgreSQL",
+            }
+        ]
+    }
+
+    c.agent.answer_question("p1", "q2", [{"questionIndex": 0, "selectedOptions": [2]}])
+    assert mock_post.call_args[1]["json"] == {
+        "answers": [{"questionIndex": 0, "selectedOptions": [2]}]
+    }
+
+
+@patch("predev_api.agent.requests.delete")
+@patch("predev_api.agent.requests.patch")
+@patch("predev_api.agent.requests.post")
+@patch("predev_api.agent.requests.get")
+def test_schedules_commands_and_webhooks(mock_get, mock_post, mock_patch, mock_delete):
+    c = client()
+
+    mock_get.return_value = response(200, {"projectId": "p1", "schedules": []})
+    c.agent.list_schedules("p1")
+    assert mock_get.call_args[0][0] == f"{BASE}/agent/projects/p1/schedules"
+
+    mock_post.return_value = response(201, {"schedule": {"id": "sch1"}})
+    c.agent.schedules.create("p1", text="every day at 9am run tests", timezone="UTC")
+    assert mock_post.call_args[0][0] == f"{BASE}/agent/projects/p1/schedules"
+    assert mock_post.call_args[1]["json"] == {
+        "text": "every day at 9am run tests",
+        "timezone": "UTC",
+    }
+
+    mock_patch.return_value = response(
+        200, {"schedule": {"id": "sch1", "status": "paused"}}
+    )
+    c.agent.update_schedule("p1", "sch1", paused=True)
+    assert mock_patch.call_args[0][0] == f"{BASE}/agent/projects/p1/schedules/sch1"
+    assert mock_patch.call_args[1]["json"] == {"paused": True}
+
+    mock_delete.return_value = response(200, {"removed": True, "scheduleId": "sch1"})
+    c.agent.delete_schedule("p1", "sch1")
+    assert mock_delete.call_args[0][0] == f"{BASE}/agent/projects/p1/schedules/sch1"
+
+    mock_post.return_value = response(
+        200, {"ok": True, "command": "btw", "result": "42"}
+    )
+    c.agent.run_command("p1", "btw", question="What DB?", session_id="s1")
+    assert mock_post.call_args[0][0] == f"{BASE}/agent/projects/p1/commands/btw"
+    assert mock_post.call_args[1]["json"] == {
+        "question": "What DB?",
+        "sessionId": "s1",
+    }
+
+    mock_get.return_value = response(200, {"projectId": "p1", "webhooks": []})
+    c.agent.list_webhooks("p1")
+    assert mock_get.call_args[0][0] == f"{BASE}/agent/projects/p1/webhooks"
+
+    mock_post.return_value = response(
+        201, {"webhook": {"id": "wh1", "secret": "whsec_123"}}
+    )
+    c.agent.webhooks.create(
+        "p1",
+        url="https://hooks.example.com/predev",
+        events=["run.completed", "question.asked"],
+    )
+    assert mock_post.call_args[0][0] == f"{BASE}/agent/projects/p1/webhooks"
+    assert mock_post.call_args[1]["json"] == {
+        "url": "https://hooks.example.com/predev",
+        "events": ["run.completed", "question.asked"],
+    }
+
+    mock_patch.return_value = response(
+        200, {"webhook": {"id": "wh1", "enabled": False}}
+    )
+    c.agent.update_webhook("p1", "wh1", enabled=False)
+    assert mock_patch.call_args[0][0] == f"{BASE}/agent/projects/p1/webhooks/wh1"
+    assert mock_patch.call_args[1]["json"] == {"enabled": False}
+
+    mock_post.return_value = response(
+        200,
+        {
+            "webhookId": "wh1",
+            "event": "webhook.test",
+            "delivered": True,
+            "statusCode": 200,
+            "latencyMs": 30,
+            "deliveryId": "d1",
+        },
+    )
+    res = c.agent.test_webhook("p1", "wh1")
+    assert res["delivered"] is True
+    assert mock_post.call_args[0][0] == f"{BASE}/agent/projects/p1/webhooks/wh1/test"
+
+    mock_delete.return_value = response(200, {"deleted": True, "webhookId": "wh1"})
+    c.agent.delete_webhook("p1", "wh1")
+    assert mock_delete.call_args[0][0] == f"{BASE}/agent/projects/p1/webhooks/wh1"
+
+
+@patch("predev_api.agent.requests.get")
+def test_stream_typed_events_and_yield_errors(mock_get):
+    mock_get.return_value = response(
+        200,
+        lines=[
+            "event: ask_question",
+            'data: {"messageId":"m1","questionId":"q1","toolId":"q1","status":"waiting_for_user","questions":[],"content":"","completed":false}',
+            "",
+            "event: sprint.phase",
+            'data: {"phase":"implement","sprintId":"sp1","title":"Auth"}',
+            "",
+            "event: background_job",
+            'data: {"messageId":"m2","jobId":"j1","state":"running","tool":"bash","toolId":"t2","text":"pytest","completed":false}',
+            "",
+            "event: message.delta",
+            'data: {"messageId":"m3","delta":"hi","subAgentId":"sub-1"}',
+            "",
+            "event: error",
+            'data: {"messageId":"m4","error":"Minor","code":"AGENT_ERROR","subAgentId":"sub-1"}',
+            "",
+            "event: done",
+            'data: {"state":"idle"}',
+            "",
+        ],
+    )
+    events = list(client().agent.stream("p1", yield_errors=True))
+    assert [e["event"] for e in events] == [
+        "ask_question",
+        "sprint.phase",
+        "background_job",
+        "message.delta",
+        "error",
+        "done",
+    ]
+    assert events[3]["data"]["subAgentId"] == "sub-1"

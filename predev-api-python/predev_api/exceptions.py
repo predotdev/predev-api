@@ -8,22 +8,39 @@ buy credits) when the user lands there. Older endpoints just return
 ``{"error": "..."}`` and surface as ``PredevAPIError``.
 """
 
-from typing import Optional
+from __future__ import annotations
+
+from typing import Any
 
 
 class PredevAPIError(Exception):
     """Base exception for Pre.dev API errors."""
-    pass
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        status_code: int | None = None,
+        code: str | None = None,
+        details: Any = None,
+        action_url: str | None = None,
+    ):
+        super().__init__(message)
+        resolved_status = status if status is not None else status_code
+        self.status: int | None = resolved_status
+        self.status_code: int | None = resolved_status
+        self.code: str | None = code
+        self.details: Any = details
+        self.action_url: str | None = action_url
 
 
 class AuthenticationError(PredevAPIError):
     """Raised when authentication fails (HTTP 401)."""
-    pass
 
 
 class RateLimitError(PredevAPIError):
     """Raised when a request is rate-limited (HTTP 429, ``code: RATE_LIMITED``)."""
-    pass
 
 
 class SubscriptionRequiredError(PredevAPIError):
@@ -36,9 +53,24 @@ class SubscriptionRequiredError(PredevAPIError):
     auto-opens the subscribe modal.
     """
 
-    def __init__(self, message: str, action_url: Optional[str] = None):
-        super().__init__(message)
-        self.action_url = action_url
+    def __init__(
+        self,
+        message: str,
+        action_url: str | None = None,
+        *,
+        status: int | None = None,
+        status_code: int | None = None,
+        code: str | None = None,
+        details: Any = None,
+    ):
+        super().__init__(
+            message,
+            status=status,
+            status_code=status_code,
+            code=code,
+            details=details,
+            action_url=action_url,
+        )
 
 
 class InsufficientCreditsError(PredevAPIError):
@@ -48,39 +80,64 @@ class InsufficientCreditsError(PredevAPIError):
     request. ``action_url`` deep-links to the credit-purchase modal.
     """
 
-    def __init__(self, message: str, action_url: Optional[str] = None):
-        super().__init__(message)
-        self.action_url = action_url
+    def __init__(
+        self,
+        message: str,
+        action_url: str | None = None,
+        *,
+        status: int | None = None,
+        status_code: int | None = None,
+        code: str | None = None,
+        details: Any = None,
+    ):
+        super().__init__(
+            message,
+            status=status,
+            status_code=status_code,
+            code=code,
+            details=details,
+            action_url=action_url,
+        )
 
 
 class QueueFullError(PredevAPIError):
     """HTTP 429, ``code: QUEUE_FULL`` — too many in-flight tasks for this user."""
-    pass
 
 
 class BatchTooLargeError(PredevAPIError):
     """HTTP 400, ``code: BATCH_TOO_LARGE`` — request had more tasks than the per-batch maximum."""
-    pass
 
 
 def exception_for_code(
-    code: Optional[str],
+    code: str | None,
     message: str,
-    action_url: Optional[str] = None,
+    action_url: str | None = None,
+    *,
+    status: int | None = None,
+    status_code: int | None = None,
+    details: Any = None,
 ) -> PredevAPIError:
     """Map a structured error ``code`` to the right typed exception.
 
     Falls back to :class:`PredevAPIError` for unknown codes so callers
     that just want ``str(e)`` keep working.
     """
+    resolved_status = status if status is not None else status_code
+    kwargs = {
+        "status": resolved_status,
+        "code": code,
+        "details": details,
+    }
     if code == "SUBSCRIPTION_REQUIRED":
-        return SubscriptionRequiredError(message, action_url)
+        return SubscriptionRequiredError(message, action_url, **kwargs)
     if code == "INSUFFICIENT_CREDITS":
-        return InsufficientCreditsError(message, action_url)
+        return InsufficientCreditsError(message, action_url, **kwargs)
     if code == "QUEUE_FULL":
-        return QueueFullError(message)
+        return QueueFullError(message, action_url=action_url, **kwargs)
     if code == "BATCH_TOO_LARGE":
-        return BatchTooLargeError(message)
+        return BatchTooLargeError(message, action_url=action_url, **kwargs)
     if code == "RATE_LIMITED":
-        return RateLimitError(message)
-    return PredevAPIError(message)
+        return RateLimitError(message, action_url=action_url, **kwargs)
+    if code == "UNAUTHENTICATED":
+        return AuthenticationError(message, action_url=action_url, **kwargs)
+    return PredevAPIError(message, action_url=action_url, **kwargs)
