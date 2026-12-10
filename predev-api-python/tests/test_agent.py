@@ -500,3 +500,159 @@ def test_agent_request_closes_response_before_retrying_429_5xx(mock_get, mock_sl
     r503.close.assert_called_once()
     r429.close.assert_called_once()
     r200.close.assert_not_called()
+
+
+@patch("predev_api.agent.requests.delete")
+@patch("predev_api.agent.requests.patch")
+@patch("predev_api.agent.requests.post")
+@patch("predev_api.agent.requests.get")
+def test_custom_models_crud_and_test(mock_get, mock_post, mock_patch, mock_delete):
+    c = client()
+
+    # list (no filter) via namespace
+    mock_get.return_value = response(200, {"models": []})
+    c.agent.models.list()
+    assert mock_get.call_args[0][0] == f"{BASE}/agent/models"
+    assert "params" not in mock_get.call_args[1]
+
+    # list (project_id filter) via convenience method
+    mock_get.return_value = response(
+        200, {"models": [{"id": "cm1", "slug": "my-vllm"}]}
+    )
+    listed = c.agent.list_models(project_id="p1")
+    assert len(listed["models"]) == 1
+    assert mock_get.call_args[0][0] == f"{BASE}/agent/models"
+    assert mock_get.call_args[1]["params"] == {"projectId": "p1"}
+
+    # create with full payload via namespace
+    mock_post.return_value = response(
+        201, {"model": {"id": "cm1", "slug": "my-vllm", "key": "custom::my-vllm"}}
+    )
+    created = c.agent.models.create(
+        name="My vLLM",
+        slug="my-vllm",
+        base_url="https://vllm.example.com/v1",
+        model_id="meta-llama/Llama-3.3-70B-Instruct",
+        protocol="openai-compatible",
+        api_key="sk-secret-123",
+        headers={"X-Tenant": "acme"},
+        context_window=131072,
+        max_output_tokens=8192,
+        supports_tools=True,
+        supports_vision=False,
+        reasoning_efforts=["low", "medium", "high"],
+        project_id="p1",
+    )
+    assert created["model"]["slug"] == "my-vllm"
+    assert mock_post.call_args[0][0] == f"{BASE}/agent/models"
+    assert mock_post.call_args[1]["json"] == {
+        "name": "My vLLM",
+        "slug": "my-vllm",
+        "baseUrl": "https://vllm.example.com/v1",
+        "modelId": "meta-llama/Llama-3.3-70B-Instruct",
+        "protocol": "openai-compatible",
+        "apiKey": "sk-secret-123",
+        "headers": {"X-Tenant": "acme"},
+        "contextWindow": 131072,
+        "maxOutputTokens": 8192,
+        "supportsTools": True,
+        "supportsVision": False,
+        "reasoningEfforts": ["low", "medium", "high"],
+        "projectId": "p1",
+    }
+
+    # update via namespace and convenience method (including URL encoding)
+    mock_patch.return_value = response(
+        200, {"model": {"id": "cm1", "name": "My vLLM v2", "supportsTools": False}}
+    )
+    c.agent.models.update("cm1", name="My vLLM v2", supports_tools=False)
+    assert mock_patch.call_args[0][0] == f"{BASE}/agent/models/cm1"
+    assert mock_patch.call_args[1]["json"] == {
+        "name": "My vLLM v2",
+        "supportsTools": False,
+    }
+
+    mock_patch.return_value = response(
+        200, {"model": {"id": "cm/1", "modelId": "qwen-2.5-coder"}}
+    )
+    c.agent.update_model("cm/1", model_id="qwen-2.5-coder", max_output_tokens=4096)
+    assert mock_patch.call_args[0][0] == f"{BASE}/agent/models/cm%2F1"
+    assert mock_patch.call_args[1]["json"] == {
+        "modelId": "qwen-2.5-coder",
+        "maxOutputTokens": 4096,
+    }
+
+    # test (ok + discoveredModels) via namespace
+    mock_post.return_value = response(
+        200,
+        {
+            "ok": True,
+            "latencyMs": 84,
+            "discoveredModels": ["meta-llama/Llama-3.3-70B-Instruct"],
+        },
+    )
+    test_ok = c.agent.models.test("cm1")
+    assert test_ok == {
+        "ok": True,
+        "latencyMs": 84,
+        "discoveredModels": ["meta-llama/Llama-3.3-70B-Instruct"],
+    }
+    assert mock_post.call_args[0][0] == f"{BASE}/agent/models/cm1/test"
+    assert mock_post.call_args[1]["json"] == {}
+
+    # test (errorCategory) via convenience method
+    mock_post.return_value = response(
+        200, {"ok": False, "latencyMs": 120, "errorCategory": "auth_failed"}
+    )
+    test_err = c.agent.test_model("cm1")
+    assert test_err["ok"] is False
+    assert test_err["errorCategory"] == "auth_failed"
+
+    # delete via namespace and convenience method
+    mock_delete.return_value = response(200, {"deleted": True, "id": "cm1"})
+    deleted = c.agent.models.delete("cm1")
+    assert deleted["deleted"] is True
+    assert mock_delete.call_args[0][0] == f"{BASE}/agent/models/cm1"
+
+    mock_delete.return_value = response(200, {"deleted": True, "id": "cm2"})
+    c.agent.delete_model("cm2")
+    assert mock_delete.call_args[0][0] == f"{BASE}/agent/models/cm2"
+
+
+@patch("predev_api.agent.requests.post")
+def test_build_methods_pass_model_option(mock_post):
+    c = client()
+    mock_post.return_value = response(
+        202, {"sessionId": "s1", "kind": "next", "model": "custom::my-vllm"}
+    )
+
+    c.agent.build(
+        "p1",
+        all=False,
+        task="Wire custom model",
+        effort="high",
+        max_credits=30,
+        model="custom::my-vllm",
+    )
+    assert mock_post.call_args[0][0] == f"{BASE}/agent/projects/p1/build"
+    assert mock_post.call_args[1]["json"] == {
+        "all": False,
+        "task": "Wire custom model",
+        "maxCredits": 30,
+        "effort": "high",
+        "model": "custom::my-vllm",
+    }
+
+    c.agent.build_next("p1", model="custom::my-vllm", effort="medium")
+    assert mock_post.call_args[1]["json"] == {
+        "all": False,
+        "effort": "medium",
+        "model": "custom::my-vllm",
+    }
+
+    c.agent.build_all("p1", model="custom::my-vllm", max_credits=100)
+    assert mock_post.call_args[1]["json"] == {
+        "all": True,
+        "maxCredits": 100,
+        "model": "custom::my-vllm",
+    }

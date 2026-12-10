@@ -18,14 +18,19 @@ import type {
 	AgentBuildOptions,
 	AgentCommandName,
 	AgentCommandResult,
+	AgentCreateModelOptions,
 	AgentCreateProjectOptions,
 	AgentCreateScheduleOptions,
 	AgentCreateSessionOptions,
 	AgentCreateWebhookOptions,
+	AgentCustomModelListResponse,
+	AgentCustomModelResponse,
+	AgentDeleteModelResult,
 	AgentDeleteScheduleResult,
 	AgentDeleteWebhookResult,
 	AgentEvent,
 	AgentGetTodosOptions,
+	AgentListModelsOptions,
 	AgentListSessionsOptions,
 	AgentListSprintsOptions,
 	AgentMergeSessionOptions,
@@ -43,8 +48,10 @@ import type {
 	AgentStatus,
 	AgentStopResult,
 	AgentStreamOptions,
+	AgentTestModelResult,
 	AgentTestWebhookResult,
 	AgentTodosResponse,
+	AgentUpdateModelOptions,
 	AgentUpdateScheduleOptions,
 	AgentUpdateWebhookOptions,
 	AgentWebhookListResponse,
@@ -271,6 +278,22 @@ export class AgentClient {
 		) => Promise<AgentTestWebhookResult>;
 	};
 
+	/** Ergonomic sub-namespace for workspace custom model endpoints (`client.agent.models.*`). */
+	readonly models: {
+		list: (
+			options?: AgentListModelsOptions
+		) => Promise<AgentCustomModelListResponse>;
+		create: (
+			options: AgentCreateModelOptions
+		) => Promise<AgentCustomModelResponse>;
+		update: (
+			id: string,
+			options: AgentUpdateModelOptions
+		) => Promise<AgentCustomModelResponse>;
+		delete: (id: string) => Promise<AgentDeleteModelResult>;
+		test: (id: string) => Promise<AgentTestModelResult>;
+	};
+
 	constructor(private readonly transport: AgentTransport) {
 		this.sessions = {
 			list: (projectId, options) => this.listSessions(projectId, options),
@@ -296,6 +319,13 @@ export class AgentClient {
 			delete: (projectId, webhookId) =>
 				this.deleteWebhook(projectId, webhookId),
 			test: (projectId, webhookId) => this.testWebhook(projectId, webhookId),
+		};
+		this.models = {
+			list: (options) => this.listModels(options),
+			create: (options) => this.createModel(options),
+			update: (id, options) => this.updateModel(id, options),
+			delete: (id) => this.deleteModel(id),
+			test: (id) => this.testModel(id),
 		};
 	}
 
@@ -328,6 +358,12 @@ export class AgentClient {
 
 	private projectPath(projectId: string, rest = ""): string {
 		return `/agent/projects/${encodeURIComponent(projectId)}${rest}`;
+	}
+
+	private modelPath(id?: string, rest = ""): string {
+		return id === undefined
+			? `/agent/models${rest}`
+			: `/agent/models/${encodeURIComponent(id)}${rest}`;
 	}
 
 	/**
@@ -363,7 +399,7 @@ export class AgentClient {
 
 	/**
 	 * Trigger a build run (`all: false` builds the next task; `all: true` builds every remaining task).
-	 * Supports `effort` (`"auto" | "low" | "medium" | "high"`) and `maxCredits`.
+	 * Supports `effort` (`"auto" | "low" | "medium" | "high"`), `maxCredits`, and `model` (e.g. `"custom::<slug>"`).
 	 */
 	async build(
 		projectId: string,
@@ -689,6 +725,58 @@ export class AgentClient {
 				projectId,
 				`/webhooks/${encodeURIComponent(webhookId)}/test`
 			),
+			{}
+		);
+	}
+
+	// ── Custom Model Endpoints ────────────────────────────
+
+	/** List workspace custom model endpoints (optionally filtered by `projectId`). */
+	async listModels(
+		options: AgentListModelsOptions = {}
+	): Promise<AgentCustomModelListResponse> {
+		const query = options.projectId
+			? `?projectId=${encodeURIComponent(options.projectId)}`
+			: "";
+		return this.request<AgentCustomModelListResponse>(
+			"GET",
+			this.modelPath(undefined, query)
+		);
+	}
+
+	/** Create a workspace custom model endpoint (e.g. self-hosted vLLM, Ollama, or OpenAI/Anthropic-compatible gateway). */
+	async createModel(
+		options: AgentCreateModelOptions
+	): Promise<AgentCustomModelResponse> {
+		return this.request<AgentCustomModelResponse>(
+			"POST",
+			this.modelPath(),
+			options
+		);
+	}
+
+	/** Update an existing workspace custom model endpoint. */
+	async updateModel(
+		id: string,
+		options: AgentUpdateModelOptions
+	): Promise<AgentCustomModelResponse> {
+		return this.request<AgentCustomModelResponse>(
+			"PATCH",
+			this.modelPath(id),
+			options
+		);
+	}
+
+	/** Delete a workspace custom model endpoint. */
+	async deleteModel(id: string): Promise<AgentDeleteModelResult> {
+		return this.request<AgentDeleteModelResult>("DELETE", this.modelPath(id));
+	}
+
+	/** Test connectivity and model discovery for a workspace custom model endpoint. */
+	async testModel(id: string): Promise<AgentTestModelResult> {
+		return this.request<AgentTestModelResult>(
+			"POST",
+			this.modelPath(id, "/test"),
 			{}
 		);
 	}

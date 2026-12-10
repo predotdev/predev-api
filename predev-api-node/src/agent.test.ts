@@ -415,4 +415,141 @@ describe("client.agent", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it("supports custom model endpoints CRUD + test via client.agent.models and convenience methods", async () => {
+		const c = client();
+
+		// list (no filter)
+		fetchMock.mockResolvedValueOnce(json(200, { models: [] }));
+		await c.agent.models.list();
+		expect(lastCall()[0]).toBe("https://api.test/agent/models");
+		expect(lastCall()[1].method).toBe("GET");
+
+		// list (projectId filter via convenience method)
+		fetchMock.mockResolvedValueOnce(json(200, { models: [{ id: "cm1", slug: "my-vllm" }] }));
+		const listed = await c.agent.listModels({ projectId: "p1" });
+		expect(listed.models).toHaveLength(1);
+		expect(lastCall()[0]).toBe("https://api.test/agent/models?projectId=p1");
+		expect(lastCall()[1].method).toBe("GET");
+
+		// create with full payload via namespace
+		const createPayload = {
+			name: "My vLLM",
+			slug: "my-vllm",
+			baseUrl: "https://vllm.example.com/v1",
+			modelId: "meta-llama/Llama-3.3-70B-Instruct",
+			protocol: "openai-compatible" as const,
+			apiKey: "sk-secret-123",
+			headers: { "X-Tenant": "acme" },
+			contextWindow: 131072,
+			maxOutputTokens: 8192,
+			supportsTools: true,
+			supportsVision: false,
+			reasoningEfforts: ["low", "medium", "high"],
+			projectId: "p1",
+		};
+		fetchMock.mockResolvedValueOnce(
+			json(201, { model: { id: "cm1", slug: "my-vllm", key: "custom::my-vllm" } })
+		);
+		const created = await c.agent.models.create(createPayload);
+		expect(created.model.slug).toBe("my-vllm");
+		expect(lastCall()[0]).toBe("https://api.test/agent/models");
+		expect(lastCall()[1].method).toBe("POST");
+		expect(JSON.parse(lastCall()[1].body)).toEqual(createPayload);
+
+		// update via namespace and convenience method
+		fetchMock.mockResolvedValueOnce(
+			json(200, { model: { id: "cm1", name: "My vLLM v2", supportsTools: false } })
+		);
+		await c.agent.models.update("cm1", { name: "My vLLM v2", supportsTools: false });
+		expect(lastCall()[0]).toBe("https://api.test/agent/models/cm1");
+		expect(lastCall()[1].method).toBe("PATCH");
+		expect(JSON.parse(lastCall()[1].body)).toEqual({ name: "My vLLM v2", supportsTools: false });
+
+		fetchMock.mockResolvedValueOnce(json(200, { model: { id: "cm/1", maxOutputTokens: 4096 } }));
+		await c.agent.updateModel("cm/1", { maxOutputTokens: 4096 });
+		expect(lastCall()[0]).toBe("https://api.test/agent/models/cm%2F1");
+		expect(lastCall()[1].method).toBe("PATCH");
+
+		// test (ok + discoveredModels) via namespace
+		fetchMock.mockResolvedValueOnce(
+			json(200, {
+				ok: true,
+				latencyMs: 84,
+				discoveredModels: ["meta-llama/Llama-3.3-70B-Instruct"],
+			})
+		);
+		const testOk = await c.agent.models.test("cm1");
+		expect(testOk).toEqual({
+			ok: true,
+			latencyMs: 84,
+			discoveredModels: ["meta-llama/Llama-3.3-70B-Instruct"],
+		});
+		expect(lastCall()[0]).toBe("https://api.test/agent/models/cm1/test");
+		expect(lastCall()[1].method).toBe("POST");
+		expect(JSON.parse(lastCall()[1].body)).toEqual({});
+
+		// test (errorCategory) via convenience method
+		fetchMock.mockResolvedValueOnce(
+			json(200, { ok: false, latencyMs: 120, errorCategory: "auth_failed" })
+		);
+		const testErr = await c.agent.testModel("cm1");
+		expect(testErr.ok).toBe(false);
+		expect(testErr.errorCategory).toBe("auth_failed");
+
+		// delete via namespace and convenience method
+		fetchMock.mockResolvedValueOnce(json(200, { deleted: true, id: "cm1" }));
+		const deleted = await c.agent.models.delete("cm1");
+		expect(deleted.deleted).toBe(true);
+		expect(lastCall()[0]).toBe("https://api.test/agent/models/cm1");
+		expect(lastCall()[1].method).toBe("DELETE");
+
+		fetchMock.mockResolvedValueOnce(json(200, { deleted: true, id: "cm2" }));
+		await c.agent.deleteModel("cm2");
+		expect(lastCall()[0]).toBe("https://api.test/agent/models/cm2");
+		expect(lastCall()[1].method).toBe("DELETE");
+	});
+
+	it("passes model option on build, buildNext, and buildAll (including custom::<slug>)", async () => {
+		const c = client();
+
+		fetchMock.mockResolvedValueOnce(
+			json(202, { sessionId: "s1", kind: "next", model: "custom::my-vllm" })
+		);
+		await c.agent.build("p1", {
+			all: false,
+			task: "Wire custom model",
+			effort: "high",
+			maxCredits: 30,
+			model: "custom::my-vllm",
+		});
+		expect(lastCall()[0]).toBe("https://api.test/agent/projects/p1/build");
+		expect(JSON.parse(lastCall()[1].body)).toEqual({
+			all: false,
+			task: "Wire custom model",
+			effort: "high",
+			maxCredits: 30,
+			model: "custom::my-vllm",
+		});
+
+		fetchMock.mockResolvedValueOnce(
+			json(202, { sessionId: "s1", kind: "next", model: "custom::my-vllm" })
+		);
+		await c.agent.buildNext("p1", { model: "custom::my-vllm", effort: "medium" });
+		expect(JSON.parse(lastCall()[1].body)).toEqual({
+			model: "custom::my-vllm",
+			effort: "medium",
+			all: false,
+		});
+
+		fetchMock.mockResolvedValueOnce(
+			json(202, { sessionId: null, kind: "all", model: "custom::my-vllm" })
+		);
+		await c.agent.buildAll("p1", { model: "custom::my-vllm", maxCredits: 100 });
+		expect(JSON.parse(lastCall()[1].body)).toEqual({
+			model: "custom::my-vllm",
+			maxCredits: 100,
+			all: true,
+		});
+	});
 });

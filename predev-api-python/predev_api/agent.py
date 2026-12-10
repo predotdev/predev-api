@@ -39,6 +39,7 @@ AgentSprintStatus = Literal[
     "queued", "running", "paused", "done", "failed", "cancelled"
 ]
 AgentCommandName = Literal["compact", "context", "btw", "review", "security-review"]
+AgentCustomModelProtocol = Literal["openai-compatible", "openai-responses", "anthropic"]
 
 SSE_RECONNECT_BASE_DELAY: float = 0.25
 SSE_RECONNECT_MAX_DELAY: float = 5.0
@@ -131,6 +132,39 @@ class AgentDoneData(TypedDict):
 
 class AgentCursorData(TypedDict):
     cursor: str
+
+
+class AgentCustomModel(TypedDict, total=False):
+    id: str
+    name: str
+    slug: str
+    key: str
+    baseUrl: str
+    modelId: str
+    protocol: str
+    hasApiKey: bool
+    apiKeyPreview: str | None
+    headers: dict[str, str]
+    contextWindow: int | None
+    maxOutputTokens: int | None
+    supportsTools: bool
+    supportsVision: bool
+    reasoningEfforts: list[str]
+    projectId: str | None
+    enabled: bool
+    lastTestedAt: str | None
+    lastTestOk: bool | None
+    createdAt: str | None
+    updatedAt: str | None
+
+
+class AgentTestModelResult(TypedDict, total=False):
+    ok: bool
+    latencyMs: float
+    discoveredModels: list[str]
+    errorCategory: str
+    error: str
+    statusCode: int | None
 
 
 class AgentEvent(TypedDict):
@@ -374,6 +408,92 @@ class _AgentWebhooksNamespace:
         return self._agent.test_webhook(project_id, webhook_id)
 
 
+class _AgentModelsNamespace:
+    """Sub-namespace ``client.agent.models`` delegating to :class:`AgentClient`."""
+
+    def __init__(self, agent: AgentClient):
+        self._agent = agent
+
+    def list(self, project_id: str | None = None) -> dict[str, Any]:
+        return self._agent.list_models(project_id=project_id)
+
+    def create(
+        self,
+        name: str,
+        base_url: str,
+        model_id: str,
+        *,
+        slug: str | None = None,
+        protocol: AgentCustomModelProtocol | str | None = None,
+        api_key: str | None = None,
+        headers: dict[str, str] | None = None,
+        context_window: int | None = None,
+        max_output_tokens: int | None = None,
+        supports_tools: bool | None = None,
+        supports_vision: bool | None = None,
+        reasoning_efforts: list[str] | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._agent.create_model(
+            name=name,
+            base_url=base_url,
+            model_id=model_id,
+            slug=slug,
+            protocol=protocol,
+            api_key=api_key,
+            headers=headers,
+            context_window=context_window,
+            max_output_tokens=max_output_tokens,
+            supports_tools=supports_tools,
+            supports_vision=supports_vision,
+            reasoning_efforts=reasoning_efforts,
+            project_id=project_id,
+        )
+
+    def update(
+        self,
+        endpoint_id: str,
+        *,
+        name: str | None = None,
+        slug: str | None = None,
+        base_url: str | None = None,
+        model_id: str | None = None,
+        protocol: AgentCustomModelProtocol | str | None = None,
+        api_key: str | None = None,
+        headers: dict[str, str] | None = None,
+        context_window: int | None = None,
+        max_output_tokens: int | None = None,
+        supports_tools: bool | None = None,
+        supports_vision: bool | None = None,
+        reasoning_efforts: list[str] | None = None,
+        project_id: str | None = None,
+        enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        return self._agent.update_model(
+            endpoint_id,
+            name=name,
+            slug=slug,
+            base_url=base_url,
+            model_id=model_id,
+            protocol=protocol,
+            api_key=api_key,
+            headers=headers,
+            context_window=context_window,
+            max_output_tokens=max_output_tokens,
+            supports_tools=supports_tools,
+            supports_vision=supports_vision,
+            reasoning_efforts=reasoning_efforts,
+            project_id=project_id,
+            enabled=enabled,
+        )
+
+    def delete(self, endpoint_id: str) -> dict[str, Any]:
+        return self._agent.delete_model(endpoint_id)
+
+    def test(self, endpoint_id: str) -> dict[str, Any]:
+        return self._agent.test_model(endpoint_id)
+
+
 class AgentClient:
     """The ``client.agent`` namespace. Create it through :class:`PredevAPI`.
 
@@ -390,6 +510,7 @@ class AgentClient:
         self.sessions = _AgentSessionsNamespace(self)
         self.schedules = _AgentSchedulesNamespace(self)
         self.webhooks = _AgentWebhooksNamespace(self)
+        self.models = _AgentModelsNamespace(self)
 
     # -- plumbing ---------------------------------------------------------
 
@@ -398,6 +519,9 @@ class AgentClient:
 
     def _project(self, project_id: str, rest: str = "") -> str:
         return f"/agent/projects/{quote(project_id, safe='')}{rest}"
+
+    def _model(self, endpoint_id: str, rest: str = "") -> str:
+        return f"/agent/models/{quote(endpoint_id, safe='')}{rest}"
 
     def _timeout(self) -> float:
         return getattr(self._client, "timeout", DEFAULT_TIMEOUT)
@@ -512,8 +636,9 @@ class AgentClient:
         session_id: str | None = None,
         max_credits: float | None = None,
         effort: AgentEffort | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]:
-        """Trigger a build run (next task or all remaining tasks) with optional effort."""
+        """Trigger a build run (next task or all remaining tasks) with optional effort and model."""
         return self._post(
             self._project(project_id, "/build"),
             self._compact(
@@ -522,6 +647,7 @@ class AgentClient:
                 sessionId=session_id,
                 maxCredits=max_credits,
                 effort=effort,
+                model=model,
             ),
         )
 
@@ -532,6 +658,7 @@ class AgentClient:
         session_id: str | None = None,
         max_credits: float | None = None,
         effort: AgentEffort | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Build the next task in the plan (or ``task``, a custom one)."""
         return self._post(
@@ -542,6 +669,7 @@ class AgentClient:
                 sessionId=session_id,
                 maxCredits=max_credits,
                 effort=effort,
+                model=model,
             ),
         )
 
@@ -550,11 +678,17 @@ class AgentClient:
         project_id: str,
         max_credits: float | None = None,
         effort: AgentEffort | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Build every remaining task in the plan."""
         return self._post(
             self._project(project_id, "/build"),
-            self._compact(all=True, maxCredits=max_credits, effort=effort),
+            self._compact(
+                all=True,
+                maxCredits=max_credits,
+                effort=effort,
+                model=model,
+            ),
         )
 
     def status(self, project_id: str, session_id: str | None = None) -> dict[str, Any]:
@@ -802,6 +936,98 @@ class AgentClient:
             self._project(project_id, f"/webhooks/{quote(webhook_id, safe='')}/test"),
             {},
         )
+
+    # -- custom model endpoints -------------------------------------------
+
+    def list_models(self, project_id: str | None = None) -> dict[str, Any]:
+        """List workspace custom model endpoints (optionally filtered by ``project_id``)."""
+        params = {"projectId": project_id} if project_id else None
+        return self._get("/agent/models", params)
+
+    def create_model(
+        self,
+        name: str,
+        base_url: str,
+        model_id: str,
+        *,
+        slug: str | None = None,
+        protocol: AgentCustomModelProtocol | str | None = None,
+        api_key: str | None = None,
+        headers: dict[str, str] | None = None,
+        context_window: int | None = None,
+        max_output_tokens: int | None = None,
+        supports_tools: bool | None = None,
+        supports_vision: bool | None = None,
+        reasoning_efforts: list[str] | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a workspace custom model endpoint."""
+        return self._post(
+            "/agent/models",
+            self._compact(
+                name=name,
+                slug=slug,
+                baseUrl=base_url,
+                modelId=model_id,
+                protocol=protocol,
+                apiKey=api_key,
+                headers=headers,
+                contextWindow=context_window,
+                maxOutputTokens=max_output_tokens,
+                supportsTools=supports_tools,
+                supportsVision=supports_vision,
+                reasoningEfforts=reasoning_efforts,
+                projectId=project_id,
+            ),
+        )
+
+    def update_model(
+        self,
+        endpoint_id: str,
+        *,
+        name: str | None = None,
+        slug: str | None = None,
+        base_url: str | None = None,
+        model_id: str | None = None,
+        protocol: AgentCustomModelProtocol | str | None = None,
+        api_key: str | None = None,
+        headers: dict[str, str] | None = None,
+        context_window: int | None = None,
+        max_output_tokens: int | None = None,
+        supports_tools: bool | None = None,
+        supports_vision: bool | None = None,
+        reasoning_efforts: list[str] | None = None,
+        project_id: str | None = None,
+        enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update an existing workspace custom model endpoint."""
+        return self._patch(
+            self._model(endpoint_id),
+            self._compact(
+                name=name,
+                slug=slug,
+                baseUrl=base_url,
+                modelId=model_id,
+                protocol=protocol,
+                apiKey=api_key,
+                headers=headers,
+                contextWindow=context_window,
+                maxOutputTokens=max_output_tokens,
+                supportsTools=supports_tools,
+                supportsVision=supports_vision,
+                reasoningEfforts=reasoning_efforts,
+                projectId=project_id,
+                enabled=enabled,
+            ),
+        )
+
+    def delete_model(self, endpoint_id: str) -> dict[str, Any]:
+        """Delete a workspace custom model endpoint."""
+        return self._delete(self._model(endpoint_id))
+
+    def test_model(self, endpoint_id: str) -> dict[str, Any]:
+        """Test connectivity and model discovery for a workspace custom model endpoint."""
+        return self._post(self._model(endpoint_id, "/test"), {})
 
     # -- streaming --------------------------------------------------------
 

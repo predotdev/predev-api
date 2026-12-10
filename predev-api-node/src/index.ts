@@ -112,4 +112,13 @@ export type {
 	AgentDeleteWebhookResult,
 	AgentTestWebhookResult,
 	VerifyWebhookSignatureOptions,
+	AgentCustomModelProtocol,
+	AgentCustomModel,
+	AgentListModelsOptions,
+	AgentCustomModelListResponse,
+	AgentCreateModelOptions,
+	AgentUpdateModelOptions,
+	AgentCustomModelResponse,
+	AgentDeleteModelResult,
+	AgentTestModelResult,
 } from "./types.js";

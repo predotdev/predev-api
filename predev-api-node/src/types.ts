@@ -400,7 +400,7 @@ export interface AgentCreateProjectOptions {
 	/** What to build, in plain words. */
 	prompt: string;
 	mode?: AgentProjectMode;
-	/** A model key such as `anthropic::claude-opus-4-5`; omit for the default. */
+	/** A model key such as `anthropic::claude-opus-4-5` or `custom::<slug>`; omit for the default. */
 	model?: string;
 	/** Retrying with the same key returns the same project instead of a second one. */
 	idempotencyKey?: string;
@@ -417,6 +417,7 @@ export interface AgentSendOptions {
 	/** Defaults to the project's Main session. */
 	sessionId?: string;
 	mode?: AgentChatMode;
+	/** A model key such as `anthropic::claude-opus-4-5` or `custom::<slug>`; omit for the default. */
 	model?: string;
 }
 
@@ -439,6 +440,8 @@ export interface AgentBuildOptions {
 	maxCredits?: number;
 	/** Reasoning/execution effort level. */
 	effort?: AgentEffort;
+	/** Model key such as `anthropic::claude-opus-4-5` or `custom::<slug>`; omit for the default. */
+	model?: string;
 }
 
 export interface AgentBuildNextOptions {
@@ -449,18 +452,23 @@ export interface AgentBuildNextOptions {
 	maxCredits?: number;
 	/** Reasoning/execution effort level. */
 	effort?: AgentEffort;
+	/** Model key such as `anthropic::claude-opus-4-5` or `custom::<slug>`; omit for the default. */
+	model?: string;
 }
 
 export interface AgentBuildAllOptions {
 	maxCredits?: number;
 	/** Reasoning/execution effort level. */
 	effort?: AgentEffort;
+	/** Model key such as `anthropic::claude-opus-4-5` or `custom::<slug>`; omit for the default. */
+	model?: string;
 }
 
 export interface AgentBuildAccepted {
 	sessionId: string | null;
 	kind: "next" | "all";
 	effort?: AgentEffort;
+	model?: string;
 	message?: string;
 }
 
@@ -866,4 +874,98 @@ export interface VerifyWebhookSignatureOptions {
 	toleranceSeconds?: number | null;
 	/** Override current Unix timestamp (seconds) for deterministic testing. */
 	nowSeconds?: number;
+}
+
+// ── Agent API: Custom Model Endpoints ──────────────────
+
+export type AgentCustomModelProtocol =
+	| "openai-compatible"
+	| "openai-responses"
+	| "anthropic"
+	| (string & {});
+
+export interface AgentCustomModel {
+	id: string;
+	name: string;
+	slug: string;
+	/** Canonical model selector key (e.g. `custom::<slug>`). */
+	key?: string;
+	baseUrl: string;
+	modelId: string;
+	protocol: AgentCustomModelProtocol;
+	hasApiKey?: boolean;
+	apiKeyPreview?: string | null;
+	headers?: Record<string, string>;
+	contextWindow?: number | null;
+	maxOutputTokens?: number | null;
+	supportsTools?: boolean;
+	supportsVision?: boolean;
+	reasoningEfforts?: string[];
+	projectId?: string | null;
+	enabled?: boolean;
+	lastTestedAt?: string | null;
+	lastTestOk?: boolean | null;
+	createdAt?: string | null;
+	updatedAt?: string | null;
+}
+
+export interface AgentListModelsOptions {
+	/** Optional project scope filter. */
+	projectId?: string;
+}
+
+export interface AgentCustomModelListResponse {
+	models: AgentCustomModel[];
+}
+
+export interface AgentCreateModelOptions {
+	name: string;
+	slug?: string;
+	baseUrl: string;
+	modelId: string;
+	protocol?: AgentCustomModelProtocol;
+	apiKey?: string;
+	headers?: Record<string, string>;
+	contextWindow?: number;
+	maxOutputTokens?: number;
+	supportsTools?: boolean;
+	supportsVision?: boolean;
+	reasoningEfforts?: string[];
+	projectId?: string;
+}
+
+export interface AgentUpdateModelOptions {
+	name?: string;
+	slug?: string;
+	baseUrl?: string;
+	modelId?: string;
+	protocol?: AgentCustomModelProtocol;
+	apiKey?: string | null;
+	headers?: Record<string, string> | null;
+	contextWindow?: number | null;
+	maxOutputTokens?: number | null;
+	supportsTools?: boolean;
+	supportsVision?: boolean;
+	reasoningEfforts?: string[] | null;
+	projectId?: string | null;
+	enabled?: boolean;
+}
+
+export interface AgentCustomModelResponse {
+	model: AgentCustomModel;
+}
+
+export interface AgentDeleteModelResult {
+	deleted: boolean;
+	id?: string;
+	modelId?: string;
+}
+
+export interface AgentTestModelResult {
+	ok: boolean;
+	latencyMs: number;
+	discoveredModels?: string[];
+	errorCategory?: string;
+	error?: string;
+	statusCode?: number | null;
 }
