@@ -2,7 +2,7 @@
 # The tag must match the version in predev-api-node/package.json,
 # predev-api-python/setup.py and predev_api/__init__.py, or nothing publishes.
 # npm publishes through trusted publishing (OIDC, set on npmjs.com for this repo + release.yml): no token.
-# PyPI publishes with the PYPI_API_TOKEN repo secret.
+# PyPI publishes through trusted publishing (OIDC, set on pypi.org for this repo + release.yml): no token.
 name: release
 
 on:
@@ -67,6 +67,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      id-token: write # PyPI trusted publishing (OIDC)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -80,4 +81,3 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: predev-api-python/dist
-          password: ${{ secrets.PYPI_API_TOKEN }}
