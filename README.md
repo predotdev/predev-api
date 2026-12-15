@@ -45,7 +45,7 @@ Both libraries provide:
 - **Deep Spec Generation**: Ultra-detailed specifications for complex systems with enterprise-grade depth
 - **Async Spec Generation**: Non-blocking async methods for long-running requests
 - **Status Tracking**: Check the status of async specification generation requests
-- **Enterprise Support**: Both solo and enterprise authentication methods
+- **One Key for Everything**: a personal `pdk_` API key authenticates every endpoint
 - **Type Safety**: Full type hints (Python) and TypeScript definitions (Node.js)
 - **Direct Spec Data**: JSON + markdown payloads returned inline alongside S3 URLs
 - **Error Handling**: Custom exceptions for different error scenarios
@@ -53,7 +53,11 @@ Both libraries provide:
 
 ## 🔑 Authentication
 
-Get your API key from the [pre.dev dashboard](https://pre.dev/projects/playground)
+Create an API key at [pre.dev/projects/integrations](https://pre.dev/projects/integrations). Keys are personal and start with `pdk_`; signing in with `predev login` or through MCP OAuth also issues one. Pass it as `api_key` (Python) or `apiKey` (Node.js), and the client sends it as `Authorization: Bearer <key>`. Org-wide keys are no longer accepted.
+
+### Rotating and revoking keys
+
+On the [Integrations page](https://pre.dev/projects/integrations) you can create and name keys, rotate a key (optionally keeping the old secret working for a short overlap while your apps switch), and revoke a key, which stops it at once. From the CLI, use `predev keys rotate` and `predev keys revoke`.
 
 ## 📚 API Endpoints
 
@@ -206,4 +210,4 @@ npx tsx examples/getStatusExample.ts
 
 - [Pre.dev Website](https://pre.dev)
 - [API Documentation](https://docs.pre.dev)
-- [Get API Key](https://pre.dev/projects/playground)
+- [Create an API Key](https://pre.dev/projects/integrations)

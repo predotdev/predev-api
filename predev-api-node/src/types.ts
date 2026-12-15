@@ -5,6 +5,7 @@
 export type File = Blob | { data: Buffer; name: string };
 
 export interface PredevAPIConfig {
+	/** Your pre.dev API key (starts with `pdk_`). Create one at https://pre.dev/projects/integrations */
 	apiKey: string;
 	baseUrl?: string;
 	/** Request timeout in milliseconds (default: 60000). */

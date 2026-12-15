@@ -564,7 +564,7 @@ async function main() {
 		console.log(
 			"⚠️  Please set your PREDEV_API_KEY environment variable or update the API_KEY constant"
 		);
-		console.log("   Get your API key from: https://pre.dev");
+		console.log("   Create an API key at: https://pre.dev/projects/integrations");
 		console.log();
 		process.exit(1);
 	}
