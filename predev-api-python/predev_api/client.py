@@ -316,7 +316,8 @@ class PredevAPI:
     Client for interacting with the Pre.dev Architect API.
 
     Args:
-        api_key: Your API key from pre.dev settings
+        api_key: Your pre.dev API key (starts with ``pdk_``). Create one at
+            https://pre.dev/projects/integrations
         base_url: Base URL for the API (default: https://api.pre.dev)
         timeout: Request timeout in seconds (default: 60.0)
         retries: Automatic exponential-backoff retries on 429/502/503/504

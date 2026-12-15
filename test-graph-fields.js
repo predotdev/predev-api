@@ -5,7 +5,11 @@
 
 import { PredevAPI } from "./predev-api-node/dist/index.js";
 
-const API_KEY = process.env.PREDEV_API_KEY || "6308d5be-66a5-4b59-ac98-721c2902751f";
+const API_KEY = process.env.PREDEV_API_KEY;
+if (!API_KEY) {
+	console.error("PREDEV_API_KEY is not set. Create an API key at https://pre.dev/projects/integrations");
+	process.exit(1);
+}
 const BASE_URL = process.env.PREDEV_API_URL || "http://localhost:3001";
 
 const client = new PredevAPI({ apiKey: API_KEY, baseUrl: BASE_URL });

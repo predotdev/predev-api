@@ -6,7 +6,7 @@
 npm install
 ```
 
-Set your API key:
+Create an API key at [pre.dev/projects/integrations](https://pre.dev/projects/integrations) (it starts with `pdk_`), then set it:
 
 ```bash
 export PREDEV_API_KEY="your_api_key_here"

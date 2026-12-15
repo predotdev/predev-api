@@ -105,11 +105,15 @@ print(result.humanSpecUrl)           # Spec for humans
 
 ## Authentication
 
-The Pre.dev API uses API key authentication. Get your API key from the [pre.dev dashboard](https://pre.dev) under Settings → API Keys:
+The Pre.dev API uses API key authentication. Create an API key at [pre.dev/projects/integrations](https://pre.dev/projects/integrations). Keys are personal and start with `pdk_`; signing in with `predev login` or through MCP OAuth also issues one. Org-wide keys are no longer accepted.
 
 ```python
 predev = PredevAPI(api_key="your_api_key")
 ```
+
+### Rotating and revoking keys
+
+On the [Integrations page](https://pre.dev/projects/integrations) you can create and name keys, rotate a key (optionally keeping the old secret working for a short overlap while your apps switch), and revoke a key, which stops it at once. From the CLI, use `predev keys rotate` and `predev keys revoke`.
 
 ## API Methods
 

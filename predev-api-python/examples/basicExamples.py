@@ -493,7 +493,7 @@ async def main():
 
     if API_KEY == "your_api_key_here":
         print("⚠️  Please set your PREDEV_API_KEY environment variable or update the API_KEY constant")
-        print("   Get your API key from: https://pre.dev")
+        print("   Create an API key at: https://pre.dev/projects/integrations")
         print()
         return
 

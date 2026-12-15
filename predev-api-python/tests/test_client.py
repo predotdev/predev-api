@@ -11,8 +11,8 @@ from predev_api import AuthenticationError, PredevAPI, PredevAPIError, RateLimit
 class TestPredevAPIInit:
     """Test PredevAPI initialization"""
 
-    def test_init_with_solo_auth(self):
-        """Test initialization with solo authentication"""
+    def test_init_with_api_key(self):
+        """Test initialization with an API key"""
         client = PredevAPI(api_key="test_key")
         assert client.api_key == "test_key"
         assert "Authorization" in client.headers
