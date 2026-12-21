@@ -3,6 +3,9 @@
 # predev-api-python/setup.py and predev_api/__init__.py, or nothing publishes.
 # npm publishes through trusted publishing (OIDC, set on npmjs.com for this repo + release.yml): no token.
 # PyPI publishes through trusted publishing (OIDC, set on pypi.org for this repo + release.yml): no token.
+# Both publish jobs run in the `release` environment, which only accepts v* tags; only org admins
+# can create v* tags (repo ruleset), the tagged commit must be on main, and the npm + PyPI
+# trusted publishers are bound to that environment.
 name: release
 
 on:
@@ -12,6 +15,9 @@ on:
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   verify:
@@ -37,10 +43,18 @@ jobs:
             exit 1
           fi
           echo "version=$tag" >> "$GITHUB_OUTPUT"
+      - name: Tagged commit is on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+            echo "::error::$GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main"
+            exit 1
+          fi
       - run: make check
 
   npm:
     needs: verify
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -63,6 +77,7 @@ jobs:
 
   pypi:
     needs: verify
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
